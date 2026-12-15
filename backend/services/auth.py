@@ -1,5 +1,6 @@
 """Firebase Admin ID-token authentication, user upsert, and per-user scan rate limiting."""
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -47,8 +48,22 @@ def init_firebase() -> None:
     """Initialize Firebase Admin SDK once at startup without logging credentials."""
     if firebase_admin._apps:
         return
-    sa_path = _resolve_service_account_path()
-    cred = credentials.Certificate(str(sa_path))
+    raw_sa_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if raw_sa_json:
+        try:
+            sa_info = json.loads(raw_sa_json)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                "Server configuration error: FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON."
+            ) from exc
+        if not isinstance(sa_info, dict):
+            raise RuntimeError(
+                "Server configuration error: FIREBASE_SERVICE_ACCOUNT_JSON must be a JSON object."
+            )
+        cred = credentials.Certificate(sa_info)
+    else:
+        sa_path = _resolve_service_account_path()
+        cred = credentials.Certificate(str(sa_path))
     firebase_admin.initialize_app(cred)
     logger.info("Firebase Admin SDK initialized.")
 

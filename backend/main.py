@@ -55,13 +55,13 @@ async def lifespan(app: FastAPI):
 
 
 def _parse_allowed_origins() -> list[str]:
-    """Read comma-separated CORS origins from env while blocking wildcard '*'."""
+    """Read comma-separated CORS origins from env, trimming whitespace and trailing slashes."""
     raw = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173")
-    origins = [
-        origin.strip()
-        for origin in raw.split(",")
-        if origin.strip() and origin.strip() != "*"
-    ]
+    origins: list[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned and cleaned != "*":
+            origins.append(cleaned)
     return origins or ["http://localhost:5173"]
 
 
@@ -92,6 +92,12 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
 
 app.include_router(auth_router)
 app.include_router(scan_router)
+
+
+@app.get("/health")
+def root_health_check() -> dict[str, str]:
+    """Lightweight cloud container liveness check."""
+    return {"status": "ok"}
 
 
 @app.get("/api/health")
