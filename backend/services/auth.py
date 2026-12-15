@@ -1,0 +1,157 @@
+"""Firebase Admin ID-token authentication, user upsert, and per-user scan rate limiting."""
+
+import logging
+import os
+from pathlib import Path
+from threading import Lock
+import time
+
+from dotenv import load_dotenv
+from fastapi import Depends, HTTPException, Request, status
+import firebase_admin
+from firebase_admin import auth as firebase_auth, credentials
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from database import User, get_db
+
+logger = logging.getLogger("veriscan.auth")
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+ENV_PATH = BACKEND_DIR / ".env"
+load_dotenv(dotenv_path=ENV_PATH)
+
+SCAN_RATE_LIMIT_MAX = 15
+SCAN_RATE_LIMIT_WINDOW_SECONDS = 3600.0
+_user_scan_timestamps: dict[str, list[float]] = {}
+_scan_rate_lock = Lock()
+
+
+def _resolve_service_account_path() -> Path:
+    raw_path = os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH", "").strip()
+    if not raw_path:
+        raise RuntimeError(
+            "Server configuration error: FIREBASE_SERVICE_ACCOUNT_PATH must be set in backend/.env."
+        )
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        backend_rel = (BACKEND_DIR / candidate).resolve()
+        root_rel = (BACKEND_DIR.parent / candidate).resolve()
+        candidate = backend_rel if backend_rel.exists() else root_rel
+    if not candidate.is_file():
+        raise RuntimeError("Firebase service account file could not be found at configured path.")
+    return candidate
+
+
+def init_firebase() -> None:
+    """Initialize Firebase Admin SDK once at startup without logging credentials."""
+    if firebase_admin._apps:
+        return
+    sa_path = _resolve_service_account_path()
+    cred = credentials.Certificate(str(sa_path))
+    firebase_admin.initialize_app(cred)
+    logger.info("Firebase Admin SDK initialized.")
+
+
+def check_scan_rate_limit(uid: str) -> None:
+    """Enforce at most 15 scans per hour per authenticated Firebase UID."""
+    now = time.monotonic()
+    cutoff = now - SCAN_RATE_LIMIT_WINDOW_SECONDS
+    with _scan_rate_lock:
+        recent = [ts for ts in _user_scan_timestamps.get(uid, []) if ts > cutoff]
+        if len(recent) >= SCAN_RATE_LIMIT_MAX:
+            _user_scan_timestamps[uid] = recent
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Scan rate limit exceeded (15 scans per hour). Please try again later.",
+            )
+        recent.append(now)
+        _user_scan_timestamps[uid] = recent
+
+
+def get_current_user(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> User:
+    """Verify Firebase Bearer ID token (including revocation & email_verified) and upsert User."""
+    auth_header = request.headers.get("Authorization", "").strip()
+    if not auth_header.startswith("Bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+
+    token = auth_header[7:].strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+
+    if not firebase_admin._apps:
+        init_firebase()
+
+    try:
+        decoded_token = firebase_auth.verify_id_token(token, check_revoked=True)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token.",
+        ) from exc
+
+    if decoded_token.get("email_verified") is not True:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email verification required. Please verify your email address.",
+        )
+
+    uid = decoded_token.get("uid") or decoded_token.get("sub")
+    if not isinstance(uid, str) or not uid.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token.",
+        )
+
+    email = (decoded_token.get("email") or "").strip().lower()
+    if not email:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated token does not contain an email address.",
+        )
+
+    display_name = (decoded_token.get("name") or "").strip()
+    if not display_name:
+        display_name = email.split("@")[0] or "VeriScan User"
+    display_name = display_name[:120]
+
+    user = db.query(User).filter(User.id == uid).first()
+    if user is None:
+        # Remove any stale non-matching UID record sharing the same email if one existed.
+        stale_by_email = db.query(User).filter(User.email == email).first()
+        if stale_by_email is not None:
+            db.delete(stale_by_email)
+            db.flush()
+
+        user = User(id=uid, email=email, full_name=display_name)
+        db.add(user)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            user = db.query(User).filter(User.id == uid).first()
+            if user is None:
+                raise
+        db.refresh(user)
+    else:
+        changed = False
+        if user.email != email:
+            user.email = email
+            changed = True
+        if display_name and user.full_name != display_name:
+            user.full_name = display_name
+            changed = True
+        if changed:
+            db.commit()
+            db.refresh(user)
+
+    return user

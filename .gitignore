@@ -1,0 +1,45 @@
+# Environment & secrets
+.env
+.env.*
+backend/.env
+frontend/.env
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+firebase-service-account.json
+*firebase-adminsdk*.json
+*.pem
+*.key
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# AI agent & local tooling workspace folders
+.agent/
+.agents/
+.gemini/
+.gsd/
+
+# Root sample media (keep frontend/public/samples/ tracked for landing showcase)
+/sample/
+/samples/
+fake.jpeg
+
+# Python caches, tests & virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+venv/
+backend/venv/
+
+# Frontend dependencies & builds
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
