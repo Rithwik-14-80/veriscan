@@ -13,6 +13,7 @@ import ReactiveButton from "./components/ReactiveButton.jsx";
 import LegalModal from "./components/LegalModal.jsx";
 import UploadPanel from "./components/UploadPanel.jsx";
 import VerdictCard from "./components/VerdictCard.jsx";
+import LocalizationSummaryPanel from "./components/LocalizationSummaryPanel.jsx";
 import ImageCompareViewer from "./components/ImageCompareViewer.jsx";
 import TemporalAnalysisStrip from "./components/TemporalAnalysisStrip.jsx";
 import FrequencyChart from "./components/FrequencyChart.jsx";
@@ -108,16 +109,11 @@ export default function App() {
 
   const handleAnalyzeFile = async (file) => {
     const videoUpload = isVideoFile(file);
+    // Reset stale verdict/heatmap/chart/report state as soon as a new file is chosen.
     setError("");
-
-    if (videoUpload && file.size > MAX_VIDEO_BYTES) {
-      const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
-      setError(`Video file is ${sizeMb} MB, which exceeds the 25 MB maximum size limit.`);
-      return;
-    }
-
-    setIsLoading(true);
-    setLoadingKind(videoUpload ? "video" : "image");
+    setAnalysis(null);
+    setSelectedFrameIndex(0);
+    setMediaKind(videoUpload ? "video" : "image");
     setSelectedFileName(file.name);
 
     if (!videoUpload) {
@@ -133,6 +129,15 @@ export default function App() {
       });
     }
 
+    if (videoUpload && file.size > MAX_VIDEO_BYTES) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+      setError(`Video file is ${sizeMb} MB, which exceeds the 25 MB maximum size limit.`);
+      return;
+    }
+
+    setIsLoading(true);
+    setLoadingKind(videoUpload ? "video" : "image");
+
     try {
       const payload = videoUpload
         ? await analyzeVideo(file)
@@ -146,6 +151,8 @@ export default function App() {
         await handleUnauthorized();
         return;
       }
+      setAnalysis(null);
+      setSelectedFrameIndex(0);
       setError(
         err instanceof Error
           ? err.message
@@ -346,6 +353,10 @@ export default function App() {
               signalBreakdown={analysis?.signal_breakdown}
               isVideo={isVideoResult}
               isLoading={isLoading}
+            />
+            <LocalizationSummaryPanel
+              forensicSummary={analysis?.forensic_summary}
+              verdict={analysis?.verdict}
             />
           </div>
 

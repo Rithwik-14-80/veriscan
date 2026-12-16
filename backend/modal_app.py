@@ -21,6 +21,7 @@ image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("ffmpeg", "libgl1", "libglib2.0-0", "ca-certificates")
     .pip_install("torch", index_url="https://download.pytorch.org/whl/cpu")
+    .pip_install("raiw-source-classify>=0.13.0")
     .pip_install_from_requirements(str(REQUIREMENTS_PATH))
     .env(
         {

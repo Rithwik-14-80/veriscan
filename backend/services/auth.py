@@ -23,6 +23,7 @@ ENV_PATH = BACKEND_DIR / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
 SCAN_RATE_LIMIT_MAX = 15
+SCAN_RATE_LIMIT_LOCAL_MAX = int(os.getenv("SCAN_RATE_LIMIT_LOCAL_MAX", "200"))
 SCAN_RATE_LIMIT_WINDOW_SECONDS = 3600.0
 _user_scan_timestamps: dict[str, list[float]] = {}
 _scan_rate_lock = Lock()
@@ -68,17 +69,35 @@ def init_firebase() -> None:
     logger.info("Firebase Admin SDK initialized.")
 
 
-def check_scan_rate_limit(uid: str) -> None:
-    """Enforce at most 15 scans per hour per authenticated Firebase UID."""
+def _is_local_dev_request(request: Request | None) -> bool:
+    """Return True when running in local development (localhost/127.0.0.1 or ENV=development)."""
+    env_mode = os.getenv("ENV", "").strip().lower()
+    if env_mode in {"development", "dev", "local"}:
+        return True
+    if env_mode == "production":
+        return False
+    if request is None:
+        return False
+    if request.headers.get("x-forwarded-for") or request.headers.get("x-forwarded-host"):
+        return False
+    client_host = (request.client.host if request.client else "").strip().lower()
+    host_header = request.headers.get("host", "").split(":")[0].strip().lower()
+    local_hosts = {"127.0.0.1", "::1", "localhost"}
+    return client_host in local_hosts and host_header in local_hosts
+
+
+def check_scan_rate_limit(uid: str, request: Request | None = None) -> None:
+    """Enforce per-user hourly scan limit (200/hr local dev, 15/hr production)."""
+    max_scans = SCAN_RATE_LIMIT_LOCAL_MAX if _is_local_dev_request(request) else SCAN_RATE_LIMIT_MAX
     now = time.monotonic()
     cutoff = now - SCAN_RATE_LIMIT_WINDOW_SECONDS
     with _scan_rate_lock:
         recent = [ts for ts in _user_scan_timestamps.get(uid, []) if ts > cutoff]
-        if len(recent) >= SCAN_RATE_LIMIT_MAX:
+        if len(recent) >= max_scans:
             _user_scan_timestamps[uid] = recent
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Scan rate limit exceeded (15 scans per hour). Please try again later.",
+                detail=f"Scan rate limit exceeded ({max_scans} scans per hour). Please try again later.",
             )
         recent.append(now)
         _user_scan_timestamps[uid] = recent

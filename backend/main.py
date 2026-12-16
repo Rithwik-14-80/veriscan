@@ -108,22 +108,23 @@ def health_check() -> dict[str, Any]:
 
 
 def _video_verdict_from_score(score: float) -> tuple[str, str]:
-    """Map peak video frame score to verdict and manipulation scope."""
-    if score >= 65.0:
+    """Map peak video frame score to calibrated 40/70 verdict and manipulation scope."""
+    if score >= 70.0:
         return "Manipulated / Fully AI-Generated", "Temporal AI / Deepfake Video"
-    if score >= 35.0:
+    if score >= 40.0:
         return "Partially Manipulated / AI-Edited", "Partial Temporal Manipulation"
     return "Authentic", "None Detected"
 
 
 @app.post("/api/analyze-image")
 async def analyze_image(
+    request: Request,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Inspect raw bytes for C2PA/XMP BEFORE Pillow, run spatial detection, and store user scan."""
-    check_scan_rate_limit(current_user.uid)
+    check_scan_rate_limit(current_user.uid, request=request)
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -176,6 +177,7 @@ async def analyze_image(
         "synthetic_probability": detection["synthetic_probability"],
         "manipulation_type": detection["manipulation_type"],
         "signal_breakdown": detection["signal_breakdown"],
+        "forensic_summary": detection.get("forensic_summary"),
         "provenance": provenance,
         "heatmap_image": heatmap_image,
         "frequency_spectrum": frequency_spectrum,
@@ -185,12 +187,13 @@ async def analyze_image(
 
 @app.post("/api/analyze-video")
 async def analyze_video(
+    request: Request,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Analyze up to 10 evenly spaced frames from a short video (<=25 MB, <=15s) and store user scan."""
-    check_scan_rate_limit(current_user.uid)
+    check_scan_rate_limit(current_user.uid, request=request)
     filename = file.filename or "uploaded_video.mp4"
     ext = Path(filename).suffix.lower()
     if ext and ext not in ALLOWED_VIDEO_EXTENSIONS:
@@ -233,6 +236,7 @@ async def analyze_video(
     detector: DeepfakeDetector = app.state.detector
     analyzed_frames: list[dict[str, Any]] = []
     peak_signals: dict[str, Any] | None = None
+    peak_frame_rgb: np.ndarray | None = None
     peak_score = -1.0
 
     for idx, frame in enumerate(video_data["frames"]):
@@ -246,6 +250,7 @@ async def analyze_video(
         if frame_scores["score"] > peak_score:
             peak_score = frame_scores["score"]
             peak_signals = frame_scores
+            peak_frame_rgb = image_rgb
 
         analyzed_frames.append(
             {
@@ -265,7 +270,39 @@ async def analyze_video(
     scores = [item["score"] for item in analyzed_frames]
     average_fake_score = round(sum(scores) / len(scores), 2)
     highest_fake_score = round(max(scores), 2)
-    verdict, manipulation_type = _video_verdict_from_score(highest_fake_score)
+
+    video_prov = {
+        "provenance_status": "Video Container (No C2PA Check)",
+        "provenance_ai_detected": False,
+        "provenance_scope": "none",
+        "source_tool": None,
+        "status_label": "Video Container (No C2PA Check)",
+    }
+
+    peak_spatial = None
+    if peak_frame_rgb is not None:
+        peak_spatial = detector.analyze_image_spatial(
+            rgb_pil=Image.fromarray(peak_frame_rgb),
+            image_rgb=peak_frame_rgb,
+            provenance=video_prov,
+            label=f"{filename}:peak_frame",
+            is_video=True,
+        )
+
+    if peak_spatial is not None:
+        verdict = peak_spatial["verdict"]
+        manipulation_type = peak_spatial["manipulation_type"]
+        # Reconcile temporal peak frame score with spatial verdict when frame-level signal is strong.
+        if verdict == "Authentic" and highest_fake_score >= 70.0:
+            verdict, manipulation_type = _video_verdict_from_score(highest_fake_score)
+            overall_prob = highest_fake_score
+        elif verdict == "Authentic":
+            overall_prob = round(min(39.0, max(peak_spatial["synthetic_probability"], average_fake_score)), 2)
+        else:
+            overall_prob = round(max(peak_spatial["synthetic_probability"], highest_fake_score), 2)
+    else:
+        verdict, manipulation_type = _video_verdict_from_score(highest_fake_score)
+        overall_prob = highest_fake_score
 
     file_details = {
         "filename": filename,
@@ -284,25 +321,32 @@ async def analyze_video(
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
-    signal_breakdown = {
-        "provenance_status": "Video Container (No C2PA Check)",
-        "provenance_ai_detected": False,
-        "provenance_tool": None,
-        "manipulation_type": manipulation_type,
-        "face_synthetic_score": highest_fake_score,
-        "background_synthetic_score": average_fake_score,
-        "global_synthetic_score": highest_fake_score,
-        "ai_detector_score": peak_signals["ai_detector_score"] if peak_signals else highest_fake_score,
-        "siglip_score": peak_signals["siglip_score"] if peak_signals else highest_fake_score,
-        "vit_ai_score": peak_signals["vit_ai_score"] if peak_signals else highest_fake_score,
-    }
+    if peak_spatial is not None:
+        signal_breakdown = dict(peak_spatial["signal_breakdown"])
+        signal_breakdown["provenance_status"] = "Video Container (No C2PA Check)"
+        signal_breakdown["manipulation_type"] = manipulation_type
+        forensic_summary = peak_spatial.get("forensic_summary")
+    else:
+        signal_breakdown = {
+            "provenance_status": "Video Container (No C2PA Check)",
+            "provenance_ai_detected": False,
+            "provenance_tool": None,
+            "manipulation_type": manipulation_type,
+            "face_synthetic_score": highest_fake_score,
+            "background_synthetic_score": average_fake_score,
+            "global_synthetic_score": highest_fake_score,
+            "ai_detector_score": peak_signals["ai_detector_score"] if peak_signals else highest_fake_score,
+            "siglip_score": peak_signals["siglip_score"] if peak_signals else highest_fake_score,
+            "vit_ai_score": peak_signals["vit_ai_score"] if peak_signals else highest_fake_score,
+        }
+        forensic_summary = None
 
     scan_record = ScanRecord(
         user_id=current_user.uid,
         filename=filename,
         media_type="video",
         verdict=verdict,
-        synthetic_probability=highest_fake_score,
+        synthetic_probability=overall_prob,
         manipulation_type=manipulation_type,
         sha256=file_details["sha256_hash"],
     )
@@ -315,9 +359,10 @@ async def analyze_video(
         "verdict": verdict,
         "average_fake_score": average_fake_score,
         "highest_fake_score": highest_fake_score,
-        "synthetic_probability": highest_fake_score,
+        "synthetic_probability": overall_prob,
         "manipulation_type": manipulation_type,
         "signal_breakdown": signal_breakdown,
+        "forensic_summary": forensic_summary,
         "duration_seconds": video_data["duration_seconds"],
         "frames_analyzed": len(analyzed_frames),
         "file_details": file_details,

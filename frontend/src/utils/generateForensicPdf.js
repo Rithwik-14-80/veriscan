@@ -306,6 +306,102 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
   doc.text(narrativeLines, margin, y);
   y += narrativeLines.length * 4.6 + 6;
 
+  // AI Localization Summary (Where AI Detected vs Authentic + Zone Table)
+  const fSummary = analysis.forensic_summary;
+  if (fSummary) {
+    ensureSpace(24);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(11);
+    doc.setTextColor(15, 23, 42);
+    doc.text("AI Localization Summary", margin, y);
+    y += 5;
+
+    const calloutBlocks = [
+      { title: "Where AI Was Detected", body: fSummary.where_ai_included || "None reported." },
+      { title: "Where Image Looks Authentic", body: fSummary.where_authentic || "None confirmed." },
+    ];
+    calloutBlocks.forEach((blk) => {
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9);
+      const wrappedBody = doc.splitTextToSize(String(blk.body), contentWidth - 8);
+      const blkH = Math.max(12, wrappedBody.length * 4.2 + 8);
+      ensureSpace(blkH + 2);
+      doc.setDrawColor(203, 213, 225);
+      doc.setFillColor(248, 250, 252);
+      doc.roundedRect(margin, y, contentWidth, blkH, 2, 2, "FD");
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text(blk.title, margin + 4, y + 5.2);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.8);
+      doc.setTextColor(51, 65, 85);
+      doc.text(wrappedBody, margin + 4, y + 10);
+      y += blkH + 3;
+    });
+
+    const zoneRows = Array.isArray(fSummary.zone_breakdown) ? fSummary.zone_breakdown : [];
+    if (zoneRows.length > 0) {
+      const zCol1 = 44;
+      const zCol2 = 22;
+      const zCol3 = 42;
+      const zCol4 = contentWidth - zCol1 - zCol2 - zCol3;
+      const drawZoneHeader = () => {
+        doc.setFillColor(241, 245, 249);
+        doc.setDrawColor(203, 213, 225);
+        doc.rect(margin, y, contentWidth, 7.2, "FD");
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8);
+        doc.setTextColor(51, 65, 85);
+        doc.text("Zone", margin + 2.5, y + 4.8);
+        doc.text("Score", margin + zCol1 + 2.5, y + 4.8);
+        doc.text("Status", margin + zCol1 + zCol2 + 2.5, y + 4.8);
+        doc.text("Finding", margin + zCol1 + zCol2 + zCol3 + 2.5, y + 4.8);
+        y += 7.2;
+      };
+
+      ensureSpace(16);
+      drawZoneHeader();
+      zoneRows.forEach((z, idx) => {
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8);
+        const wrappedReason = doc.splitTextToSize(String(z.reason || ""), zCol4 - 5);
+        const rowH = Math.max(7.2, wrappedReason.length * 3.8 + 3.2);
+        if (y + rowH > pageHeight - margin) {
+          doc.addPage();
+          y = margin;
+          drawZoneHeader();
+        }
+        doc.setDrawColor(226, 232, 240);
+        doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
+        doc.rect(margin, y, contentWidth, rowH, "FD");
+
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(15, 23, 42);
+        doc.text(String(z.zone || ""), margin + 2.5, y + 4.8);
+
+        doc.setFont("courier", "normal");
+        doc.text(`${Number(z.ai_score ?? 0).toFixed(1)}%`, margin + zCol1 + 2.5, y + 4.8);
+
+        doc.setFont("helvetica", "bold");
+        if (z.status === "AI Detected") {
+          doc.setTextColor(190, 18, 60);
+        } else if (z.status === "Mild Re-encoding / Noise") {
+          doc.setTextColor(180, 83, 9);
+        } else {
+          doc.setTextColor(4, 120, 87);
+        }
+        doc.text(String(z.status || ""), margin + zCol1 + zCol2 + 2.5, y + 4.8);
+
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(51, 65, 85);
+        doc.text(wrappedReason, margin + zCol1 + zCol2 + zCol3 + 2.5, y + 4.8);
+        y += rowH;
+      });
+      y += 6;
+    }
+  }
+
   // Signal Breakdown Table (Spatial Face vs Background + Dual-Model + C2PA)
   const breakdown = analysis.signal_breakdown;
   if (breakdown) {
@@ -474,7 +570,8 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
         drawFrameTableHeader();
       }
 
-      const isFrameHigh = frame.score >= 50;
+      const isFrameDanger = frame.score >= 70;
+      const isFrameWarn = frame.score >= 40 && frame.score < 70;
       doc.setDrawColor(226, 232, 240);
       doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
       doc.rect(margin, y, contentWidth, rowHeight, "FD");
@@ -486,13 +583,19 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
       doc.text(String(frame.timestamp), margin + colWidths[0] + 3, y + 5);
       doc.text(`${Number(frame.score).toFixed(2)}%`, margin + colWidths[0] + colWidths[1] + 3, y + 5);
 
-      if (isFrameHigh) {
-        doc.setTextColor(185, 28, 28);
+      if (isFrameDanger) {
+        doc.setTextColor(190, 18, 60);
+      } else if (isFrameWarn) {
+        doc.setTextColor(180, 83, 9);
       } else {
         doc.setTextColor(4, 120, 87);
       }
       doc.text(
-        isFrameHigh ? "Manipulated / Deepfake" : "Authentic",
+        isFrameDanger
+          ? "Manipulated / Deepfake"
+          : isFrameWarn
+            ? "Partial / Edited"
+            : "Authentic",
         margin + colWidths[0] + colWidths[1] + colWidths[2] + 3,
         y + 5
       );

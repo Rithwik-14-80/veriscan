@@ -254,3 +254,93 @@ def compute_frequency_spectrum(
             "high_to_low_ratio": round(high_energy / low_energy, 4) if low_energy > 0.0 else 0.0,
         },
     }
+
+
+def compute_perimeter_forensics(
+    image_rgb: np.ndarray,
+    quality: int = 90,
+) -> dict[str, Any]:
+    """Compute center-vs-border high-pass noise residual variance and ELA differentials for outpainting detection."""
+    h, w = image_rgb.shape[:2]
+    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    # SRM-style high-pass residual highlights subtle generative smoothing / synthetic grain shifts.
+    residual = cv2.Laplacian(gray, cv2.CV_32F)
+
+    bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
+    ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if ok:
+        recompressed = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        ela_map = (
+            np.max(cv2.absdiff(bgr, recompressed), axis=2).astype(np.float32)
+            if recompressed is not None
+            else np.zeros((h, w), dtype=np.float32)
+        )
+    else:
+        ela_map = np.zeros((h, w), dtype=np.float32)
+
+    # 5 spatial zones: middle 50% center + 22% outer borders
+    cx0, cy0 = int(w * 0.25), int(h * 0.25)
+    cx1, cy1 = max(cx0 + 16, int(w * 0.75)), max(cy0 + 16, int(h * 0.75))
+    bw = max(16, int(w * 0.22))
+    bh = max(16, int(h * 0.22))
+
+    zones = {
+        "center_subject": (cx0, cy0, cx1, cy1),
+        "left_border": (0, 0, bw, h),
+        "right_border": (w - bw, 0, w, h),
+        "top_border": (0, 0, w, bh),
+        "bottom_border": (0, h - bh, w, h),
+    }
+
+    center_res = residual[cy0:cy1, cx0:cx1]
+    center_ela = ela_map[cy0:cy1, cx0:cx1]
+    c_noise_var = float(np.var(center_res))
+    c_ela_mean = float(np.mean(center_ela))
+    c_ela_var = float(np.var(center_ela))
+
+    border_diffs: dict[str, dict[str, float]] = {}
+    seam_components: list[float] = []
+
+    for name, (x0, y0, x1, y1) in zones.items():
+        if name == "center_subject":
+            continue
+        b_res = residual[y0:y1, x0:x1]
+        b_ela = ela_map[y0:y1, x0:x1]
+        b_noise_var = float(np.var(b_res)) if b_res.size else c_noise_var
+        b_ela_mean = float(np.mean(b_ela)) if b_ela.size else c_ela_mean
+        b_ela_var = float(np.var(b_ela)) if b_ela.size else c_ela_var
+
+        noise_var_ratio = max(b_noise_var, c_noise_var) / max(min(b_noise_var, c_noise_var), 1.0)
+        ela_mean_diff = abs(b_ela_mean - c_ela_mean)
+        ela_var_ratio = max(b_ela_var, c_ela_var) / max(min(b_ela_var, c_ela_var), 0.15)
+
+        # Combine ELA discrepancy (strongest outpainting cue) with noise floor ratio.
+        noise_term = min(40.0, max(0.0, (noise_var_ratio - 1.35) * 14.0))
+        ela_term = min(60.0, ela_mean_diff * 55.0 + max(0.0, (ela_var_ratio - 1.4) * 12.0))
+        zone_seam = round(min(100.0, noise_term + ela_term), 2)
+        seam_components.append(zone_seam)
+
+        border_diffs[name] = {
+            "noise_var": round(b_noise_var, 2),
+            "noise_var_ratio": round(noise_var_ratio, 3),
+            "ela_mean": round(b_ela_mean, 3),
+            "ela_mean_diff": round(ela_mean_diff, 3),
+            "ela_var_ratio": round(ela_var_ratio, 3),
+            "zone_seam_score": zone_seam,
+        }
+
+    top2_seams = sorted(seam_components, reverse=True)[:2]
+    outpaint_seam_score = round(sum(top2_seams) / max(1, len(top2_seams)), 2)
+
+    return {
+        "center_stats": {
+            "noise_var": round(c_noise_var, 2),
+            "ela_mean": round(c_ela_mean, 3),
+            "ela_var": round(c_ela_var, 3),
+        },
+        "borders": border_diffs,
+        "outpaint_seam_score": outpaint_seam_score,
+        "max_ela_mean_diff": round(max((b["ela_mean_diff"] for b in border_diffs.values()), default=0.0), 3),
+        "max_noise_var_ratio": round(max((b["noise_var_ratio"] for b in border_diffs.values()), default=1.0), 3),
+    }

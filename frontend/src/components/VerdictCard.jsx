@@ -128,19 +128,19 @@ export default function VerdictCard({
                 style={{ width: `${clampedProb}%` }}
               />
               <div
-                title="35% partial threshold"
-                className="absolute top-0 bottom-0 left-[35%] w-px bg-[var(--text-primary)]/25"
+                title="40% partial threshold"
+                className="absolute top-0 bottom-0 left-[40%] w-px bg-[var(--text-primary)]/25"
               />
               <div
-                title="65% deepfake threshold"
-                className="absolute top-0 bottom-0 left-[65%] w-px bg-[var(--text-primary)]/25"
+                title="70% deepfake threshold"
+                className="absolute top-0 bottom-0 left-[70%] w-px bg-[var(--text-primary)]/25"
               />
             </div>
 
             <div className="mt-2 flex justify-between font-mono text-[10px] text-[var(--text-muted)]">
               <span>0% Authentic</span>
-              <span>35% Partial</span>
-              <span>65% Fake</span>
+              <span>40% Partial</span>
+              <span>70% Fake</span>
               <span>100%</span>
             </div>
 

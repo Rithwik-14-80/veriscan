@@ -25,7 +25,8 @@ export default function TemporalAnalysisStrip({
       <div className="flex gap-2.5 overflow-x-auto pb-1.5">
         {frames.map((frame, idx) => {
           const isSelected = idx === selectedIndex;
-          const isHigh = frame.score >= 50;
+          const isDanger = frame.score >= 70;
+          const isWarn = frame.score >= 40 && frame.score < 70;
           return (
             <button
               key={`${frame.frame_index}-${idx}`}
@@ -55,9 +56,11 @@ export default function TemporalAnalysisStrip({
                 </span>
                 <span
                   className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                    isHigh
+                    isDanger
                       ? "border-[#F43F5E]/40 bg-[#F43F5E]/14 text-[#F43F5E]"
-                      : "border-[#34D399]/40 bg-[#34D399]/14 text-[#34D399]"
+                      : isWarn
+                        ? "border-[#FBBF24]/40 bg-[#FBBF24]/14 text-[#FBBF24]"
+                        : "border-[#34D399]/40 bg-[#34D399]/14 text-[#34D399]"
                   }`}
                 >
                   {frame.score.toFixed(1)}%
