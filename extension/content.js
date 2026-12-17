@@ -1072,9 +1072,9 @@
           const ctx = canvas.getContext("2d");
           if (ctx) {
             ctx.drawImage(imgEl, 0, 0, canvas.width, canvas.height);
-            const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+            const dataUrl = canvas.toDataURL("image/png");
             if (dataUrl && dataUrl.startsWith("data:image/")) {
-              console.log("[VeriScan] Captured image via offscreen canvas fallback.");
+              console.log("[VeriScan] Captured image via lossless PNG canvas fallback.");
               return dataUrl;
             }
           }
