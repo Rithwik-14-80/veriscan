@@ -247,10 +247,100 @@ def inspect_raw_provenance(raw_bytes: bytes, filename: str) -> dict[str, Any]:
     }
 
 
+EDITING_SOFTWARE_TOKENS = (
+    "photoshop",
+    "lightroom",
+    "gimp",
+    "snapseed",
+    "picsart",
+    "facetune",
+    "meitu",
+    "remini",
+    "faceapp",
+    "deepfake",
+    "faceswap",
+    "simswap",
+    "roop",
+    "midjourney",
+    "dall-e",
+    "stable diffusion",
+    "imagen",
+    "gemini",
+    "firefly",
+    "comfyui",
+    "automatic1111",
+)
+
+
+def inspect_oem_camera_exif(
+    pil_image: Image.Image,
+    exif_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Check whether intact native smartphone/DSLR EXIF ISP headers exist with zero editing/AI tags."""
+    merged: dict[str, Any] = dict(exif_info or {})
+    if not merged and pil_image is not None:
+        try:
+            exif_data = pil_image.getexif()
+            if exif_data:
+                from PIL import ExifTags
+
+                for tag_id, value in exif_data.items():
+                    merged[str(ExifTags.TAGS.get(tag_id, tag_id))] = value
+                try:
+                    sub_ifd = exif_data.get_ifd(0x8769)
+                    for tag_id, value in sub_ifd.items():
+                        merged[str(ExifTags.TAGS.get(tag_id, tag_id))] = value
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    lowered_blob_parts: list[str] = []
+    for k, v in merged.items():
+        if str(k).lower() in {"software", "processingsoftware", "artist", "imagedescription", "hostcomputer"}:
+            lowered_blob_parts.append(str(v).lower())
+    for k, v in (pil_image.info or {}).items() if pil_image is not None else []:
+        if isinstance(v, (str, bytes)):
+            txt = v.decode("utf-8", errors="ignore") if isinstance(v, bytes) else v
+            lowered_blob_parts.append(f"{k}:{txt}".lower())
+
+    software_text = " ".join(lowered_blob_parts)
+    editing_hits = [tok for tok in EDITING_SOFTWARE_TOKENS if tok in software_text]
+
+    make = str(merged.get("Make") or "").strip()
+    model = str(merged.get("Model") or "").strip()
+    isp_checks = {
+        "Make": bool(make),
+        "Model": bool(model),
+        "ExposureTime": bool(merged.get("ExposureTime")),
+        "FNumber": bool(merged.get("FNumber")),
+        "ISOSpeedRatings": bool(merged.get("ISOSpeedRatings") or merged.get("PhotographicSensitivity")),
+        "DateTimeOriginal": bool(merged.get("DateTimeOriginal")),
+    }
+    isp_count = sum(
+        1
+        for key in ("ExposureTime", "FNumber", "ISOSpeedRatings", "DateTimeOriginal")
+        if isp_checks[key]
+    )
+    intact = bool(make and model and isp_count >= 3 and not editing_hits)
+
+    return {
+        "intact": intact,
+        "make": make or None,
+        "model": model or None,
+        "camera_fields_present": [k for k, ok in isp_checks.items() if ok],
+        "editing_software_found": editing_hits,
+    }
+
+
 def scan_pil_exif_for_ai(pil_image: Image.Image, exif_info: dict[str, Any], provenance: dict[str, Any]) -> dict[str, Any]:
-    """Supplement raw-byte provenance with decoded PIL info/EXIF tags if any AI signature appears."""
+    """Supplement raw-byte provenance with decoded PIL info/EXIF tags and OEM camera corroboration."""
+    oem_camera = inspect_oem_camera_exif(pil_image, exif_info)
+
     if provenance.get("provenance_ai_detected"):
-        return provenance
+        updated = dict(provenance)
+        updated["oem_camera_exif"] = oem_camera
+        return updated
 
     candidates: list[str] = []
     for key, val in (pil_image.info or {}).items():
@@ -278,5 +368,9 @@ def scan_pil_exif_for_ai(pil_image: Image.Image, exif_info: dict[str, Any], prov
         updated["source_tool"] = hits[0]
         updated["status_label"] = f"AI Provenance Tag ({', '.join(hits)})"
         updated["xmp_exif_ai_matches"] = list(dict.fromkeys([*provenance.get("xmp_exif_ai_matches", []), *hits]))
+        updated["oem_camera_exif"] = oem_camera
         return updated
-    return provenance
+
+    updated = dict(provenance)
+    updated["oem_camera_exif"] = oem_camera
+    return updated

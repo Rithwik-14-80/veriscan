@@ -66,8 +66,24 @@ def extract_file_details(
     }
 
 
+def downscale_rgb_for_analysis(image_rgb: np.ndarray, max_side: int = 1024) -> np.ndarray:
+    """Downscale oversized images once to max_side on longest axis for fast ELA/FFT/OpenCV passes."""
+    h, w = image_rgb.shape[:2]
+    long_side = max(h, w)
+    if long_side <= max_side:
+        return image_rgb
+    scale = max_side / float(long_side)
+    new_w = max(32, int(round(w * scale)))
+    new_h = max(32, int(round(h * scale)))
+    return np.ascontiguousarray(
+        cv2.resize(image_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA),
+        dtype=np.uint8,
+    )
+
+
 def generate_ela_heatmap_base64(image_rgb: np.ndarray, quality: int = 90) -> str:
     """Compute OpenCV Error Level Analysis heatmap blended onto the original image."""
+    image_rgb = downscale_rgb_for_analysis(image_rgb, max_side=1024)
     bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
     ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
@@ -209,6 +225,7 @@ def compute_frequency_spectrum(
     num_bins: int = 32,
 ) -> dict[str, Any]:
     """Compute 2D FFT log-magnitude spectrum and radial azimuthal profile for charting."""
+    image_rgb = downscale_rgb_for_analysis(image_rgb, max_side=1024)
     gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
     f_transform = np.fft.fft2(gray)
     f_shifted = np.fft.fftshift(f_transform)
@@ -261,11 +278,17 @@ def compute_perimeter_forensics(
     quality: int = 90,
 ) -> dict[str, Any]:
     """Compute center-vs-border high-pass noise residual variance and ELA differentials for outpainting detection."""
+    image_rgb = downscale_rgb_for_analysis(image_rgb, max_side=1024)
     h, w = image_rgb.shape[:2]
     gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
 
     # SRM-style high-pass residual highlights subtle generative smoothing / synthetic grain shifts.
     residual = cv2.Laplacian(gray, cv2.CV_32F)
+    # Local edge/texture gradient magnitude prevents plain painted walls vs. patterned
+    # clothing from causing false-positive raw ELA contrast alerts.
+    grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = cv2.magnitude(grad_x, grad_y)
 
     bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
     ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
@@ -295,9 +318,12 @@ def compute_perimeter_forensics(
 
     center_res = residual[cy0:cy1, cx0:cx1]
     center_ela = ela_map[cy0:cy1, cx0:cx1]
+    center_grad = grad_mag[cy0:cy1, cx0:cx1]
     c_noise_var = float(np.var(center_res))
     c_ela_mean = float(np.mean(center_ela))
     c_ela_var = float(np.var(center_ela))
+    c_grad_mean = max(4.0, float(np.mean(center_grad)))
+    c_ela_norm = c_ela_mean / c_grad_mean
 
     border_diffs: dict[str, dict[str, float]] = {}
     seam_components: list[float] = []
@@ -307,17 +333,29 @@ def compute_perimeter_forensics(
             continue
         b_res = residual[y0:y1, x0:x1]
         b_ela = ela_map[y0:y1, x0:x1]
+        b_grad = grad_mag[y0:y1, x0:x1]
         b_noise_var = float(np.var(b_res)) if b_res.size else c_noise_var
         b_ela_mean = float(np.mean(b_ela)) if b_ela.size else c_ela_mean
         b_ela_var = float(np.var(b_ela)) if b_ela.size else c_ela_var
+        b_grad_mean = max(4.0, float(np.mean(b_grad))) if b_grad.size else c_grad_mean
+        b_ela_norm = b_ela_mean / b_grad_mean
 
         noise_var_ratio = max(b_noise_var, c_noise_var) / max(min(b_noise_var, c_noise_var), 1.0)
         ela_mean_diff = abs(b_ela_mean - c_ela_mean)
+        norm_ela_diff = abs(b_ela_norm - c_ela_norm)
         ela_var_ratio = max(b_ela_var, c_ela_var) / max(min(b_ela_var, c_ela_var), 0.15)
 
-        # Combine ELA discrepancy (strongest outpainting cue) with noise floor ratio.
-        noise_term = min(40.0, max(0.0, (noise_var_ratio - 1.35) * 14.0))
-        ela_term = min(60.0, ela_mean_diff * 55.0 + max(0.0, (ela_var_ratio - 1.4) * 12.0))
+        # Combine gradient-normalized ELA discrepancy with noise floor ratio;
+        # flat low-texture borders (e.g., plain painted walls) do not inflate raw ELA difference.
+        noise_term = min(40.0, max(0.0, (noise_var_ratio - 1.45) * 14.0))
+        norm_ela_term = min(45.0, max(0.0, (norm_ela_diff - 0.03) * 260.0))
+        textured_raw_bonus = (
+            min(15.0, max(0.0, (ela_mean_diff - 0.35) * 20.0))
+            if min(b_grad_mean, c_grad_mean) >= 9.0
+            else 0.0
+        )
+        ela_var_bonus = min(15.0, max(0.0, (ela_var_ratio - 1.75) * 8.0))
+        ela_term = min(60.0, norm_ela_term + textured_raw_bonus + ela_var_bonus)
         zone_seam = round(min(100.0, noise_term + ela_term), 2)
         seam_components.append(zone_seam)
 
@@ -326,7 +364,9 @@ def compute_perimeter_forensics(
             "noise_var_ratio": round(noise_var_ratio, 3),
             "ela_mean": round(b_ela_mean, 3),
             "ela_mean_diff": round(ela_mean_diff, 3),
+            "norm_ela_diff": round(norm_ela_diff, 4),
             "ela_var_ratio": round(ela_var_ratio, 3),
+            "grad_mean": round(b_grad_mean, 2),
             "zone_seam_score": zone_seam,
         }
 

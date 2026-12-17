@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import {
+  CheckCircle2,
   Loader2,
   Upload,
   FileImage,
@@ -7,10 +8,17 @@ import {
 } from "lucide-react";
 import ReactiveButton from "./ReactiveButton.jsx";
 
+const SCAN_STAGES = [
+  "Extracting metadata & face",
+  "Running AI models",
+  "Finalizing verdict",
+];
+
 export default function UploadPanel({
   onFileSelect,
   isLoading,
   loadingKind,
+  scanStage = 0,
   error,
   selectedFileName,
 }) {
@@ -90,7 +98,7 @@ export default function UploadPanel({
         />
 
         {isLoading ? (
-          <div className="flex flex-col items-center gap-3">
+          <div className="flex w-full flex-col items-center gap-3">
             <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--accent-primary-muted)] text-[var(--accent-primary)]">
               <Loader2 className="h-6 w-6 animate-spin" />
             </div>
@@ -100,11 +108,33 @@ export default function UploadPanel({
                   ? "Analyzing Video Timeline"
                   : "Analyzing Image Signals"}
               </p>
-              <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                {loadingKind === "video"
-                  ? "Extracting up to 10 frames, running AI detector & ELA heatmaps"
-                  : "Running neural detector, ELA map, and 2D FFT spectrum"}
-              </p>
+              <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5 text-[11px]">
+                {SCAN_STAGES.map((stageLabel, idx) => {
+                  const isDone = idx < scanStage;
+                  const isActive = idx === scanStage;
+                  return (
+                    <div key={stageLabel} className="flex items-center gap-1.5">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium transition-colors ${
+                          isActive
+                            ? "border-[var(--accent-primary)]/60 bg-[var(--accent-primary-muted)] text-[var(--accent-primary)]"
+                            : isDone
+                              ? "border-[#34D399]/35 bg-[#34D399]/10 text-[#34D399]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {isDone && <CheckCircle2 className="h-3 w-3 shrink-0" />}
+                        <span>{stageLabel}</span>
+                      </span>
+                      {idx < SCAN_STAGES.length - 1 && (
+                        <span className="text-[var(--text-muted)]" aria-hidden="true">
+                          &rarr;
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         ) : (

@@ -24,6 +24,15 @@ function formatExifSummary(exifInfo) {
     .join(" | ");
 }
 
+function getFriendlyVerdictLabel(verdict, isVideo) {
+  const lower = (verdict || "").toLowerCase();
+  if (lower.includes("partially")) return "Partially AI-Edited";
+  if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) {
+    return "Likely AI-Generated / Deepfake";
+  }
+  return isVideo ? "Likely Authentic Video" : "Likely Authentic Photo";
+}
+
 function loadImageAsJpegDataUrl(src) {
   return new Promise((resolve, reject) => {
     if (!src) {
@@ -88,40 +97,169 @@ function drawFittedImageBox(doc, imageData, x, y, boxW, boxH, caption) {
 
 function buildFindingsNarrative({ analysis, isVideo, highestRiskFrame, spectrumSummary }) {
   const verdict = analysis.verdict || "Unknown";
-  const isFake = verdict.toLowerCase().includes("manipulated");
+  const lower = verdict.toLowerCase();
+  const isPartial = lower.includes("partially");
+  const isManipulated =
+    !isPartial &&
+    (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake"));
+  const scope = analysis.manipulation_type || analysis.signal_breakdown?.manipulation_type || "None Detected";
+  const isFaceSwap = scope.toLowerCase().includes("face-swap");
+  const breakdown = analysis.signal_breakdown || {};
   const details = analysis.file_details || {};
   const hasExif = details.exif_info && Object.keys(details.exif_info).length > 0;
 
   const parts = [];
   if (isVideo && highestRiskFrame) {
     parts.push(
-      `Automated temporal analysis sampled ${analysis.frames.length} evenly spaced frames across ${analysis.duration_seconds}s of video. The neural classifier (prithivMLmods/deepfake-detector-model-v1) produced an overall verdict of "${verdict}", with an average synthetic probability of ${analysis.average_fake_score.toFixed(2)}% and a peak synthetic probability of ${analysis.highest_fake_score.toFixed(2)}% observed at timestamp ${highestRiskFrame.timestamp}.`
+      `VeriScan sampled ${analysis.frames.length} evenly spaced frames across ${analysis.duration_seconds}s of video, returning a verdict of "${verdict}" (${Number(analysis.synthetic_probability).toFixed(2)}% overall AI likelihood; ${analysis.average_fake_score.toFixed(2)}% average frame score; ${analysis.highest_fake_score.toFixed(2)}% peak at ${highestRiskFrame.timestamp}).`
     );
   } else {
     parts.push(
-      `The SigLIP deepfake classifier (prithivMLmods/deepfake-detector-model-v1) evaluated the uploaded image and returned a verdict of "${verdict}" with a synthetic manipulation probability of ${Number(analysis.synthetic_probability).toFixed(2)}%.`
+      `VeriScan evaluated the uploaded image across four independent neural and pixel-forensic checks, returning a verdict of "${verdict}" (Manipulation Scope: ${scope}) with an AI likelihood of ${Number(analysis.synthetic_probability).toFixed(2)}%.`
     );
   }
 
-  parts.push(
-    isFake
-      ? "Error Level Analysis (ELA) highlights localized compression inconsistencies in the anomaly heatmap overlay that are consistent with synthetic generation or post-processing edits."
-      : "Error Level Analysis (ELA) shows comparatively uniform JPEG recompression residuals across the frame without pronounced localized manipulation artifacts."
-  );
+  if (isManipulated && !isFaceSwap) {
+    parts.push(
+      `Full-frame detectors identified strong synthetic generation signatures across the image (Full-Image AI Detector: ${Number(breakdown.ai_detector_score ?? 0).toFixed(2)}%, SigLIP Deepfake Classifier: ${Number(breakdown.siglip_score ?? 0).toFixed(2)}%), indicating the entire scene was synthetically generated even where background walls or borders contain low surface detail.`
+    );
+  } else if (isFaceSwap) {
+    parts.push(
+      `Facial manipulation models converged on strong deepfake or blending signatures across the tight face region (Face Region Score: ${Number(breakdown.face_synthetic_score ?? 0).toFixed(2)}%, SigLIP: ${Number(breakdown.siglip_score ?? 0).toFixed(2)}%), while surrounding clothing and camera background areas remained consistent with an original recording.`
+    );
+  } else if (isPartial) {
+    parts.push(
+      `Spatial comparison detected localized AI editing matching "${scope}" (Face Region: ${Number(breakdown.face_synthetic_score ?? 0).toFixed(2)}%, Background Region: ${Number(breakdown.background_synthetic_score ?? 0).toFixed(2)}%, Outpaint Seam Index: ${Number(breakdown.outpaint_seam_score ?? 0).toFixed(1)}).`
+    );
+  } else {
+    parts.push(
+      "Multi-model consensus, camera sensor physics, and texture-normalized Error Level Analysis (ELA) remained consistent with genuine photographic optics, dampening any isolated compression or smartphone smoothing artifacts."
+    );
+  }
 
   if (spectrumSummary) {
     parts.push(
-      `2D Fast Fourier Transform (FFT) spectral profiling measured a mean log-magnitude of ${spectrumSummary.mean_magnitude} and a high-to-low spatial frequency ratio of ${spectrumSummary.high_to_low_ratio}.`
+      `2D FFT frequency analysis measured a mean log-magnitude of ${spectrumSummary.mean_magnitude} and high-to-low frequency ratio of ${spectrumSummary.high_to_low_ratio}.`
     );
   }
 
-  parts.push(
-    hasExif
-      ? "Container/EXIF metadata fields were present and preserved in the provenance table below."
-      : "No embedded EXIF camera metadata tags were detected, which is common in re-encoded web exports and AI-generated media."
-  );
+  if (breakdown.oem_camera_exif?.intact) {
+    parts.push(
+      `Intact native camera EXIF metadata (${breakdown.oem_camera_exif.make || ""} ${breakdown.oem_camera_exif.model || ""}) was present and corroborated camera origin.`
+    );
+  } else if (hasExif) {
+    parts.push("Basic file/container metadata fields were present in the uploaded file.");
+  } else {
+    parts.push(
+      "No camera EXIF metadata was embedded, which is common in AI-generated images as well as photos re-saved through messaging or social apps."
+    );
+  }
 
   return parts.join(" ");
+}
+
+function buildInDepthMetricsRows({ analysis, breakdown, spectrumSummary }) {
+  const verdict = analysis.verdict || "";
+  const lower = verdict.toLowerCase();
+  const isPartial = lower.includes("partially");
+  const isFullFake =
+    !isPartial &&
+    (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake"));
+
+  const fullAi = Number(breakdown.ai_detector_score ?? 0);
+  const siglip = Number(breakdown.siglip_score ?? 0);
+  const vitAi = Number(breakdown.vit_ai_score ?? 0);
+  const raiw = typeof breakdown.raiw_source_score === "number" ? Number(breakdown.raiw_source_score) : null;
+  const faceScore = typeof breakdown.face_synthetic_score === "number" ? Number(breakdown.face_synthetic_score) : null;
+  const bgScore =
+    typeof breakdown.background_synthetic_score === "number" ? Number(breakdown.background_synthetic_score) : null;
+  const zones = breakdown.perimeter_zones || {};
+  const boundaryRatio = typeof breakdown.boundary_ela_ratio === "number" ? Number(breakdown.boundary_ela_ratio) : null;
+  const seamScore = typeof breakdown.outpaint_seam_score === "number" ? Number(breakdown.outpaint_seam_score) : null;
+  const fftRatio =
+    typeof breakdown.fft_high_low_ratio === "number"
+      ? Number(breakdown.fft_high_low_ratio)
+      : spectrumSummary?.high_to_low_ratio ?? null;
+
+  const rows = [
+    {
+      metric: "Full-Image AI Detector (Ateeqq)",
+      value: `${fullAi.toFixed(2)}%`,
+      explanation: `Checks the whole image for diffusion and synthetic rendering artifacts. Normal real photos typically score below 40%; scores >= 75% strongly indicate full-frame AI generation. Here, ${fullAi.toFixed(2)}% ${fullAi >= 75 ? "provided strong whole-image AI evidence" : fullAi >= 45 ? "showed moderate synthetic likelihood" : "indicated natural whole-frame structure"}.`,
+    },
+    {
+      metric: "Facial Deepfake Classifier (SigLIP)",
+      value: `${siglip.toFixed(2)}%`,
+      explanation: `Evaluates tight inner-face and hairline/jawline crops for face-swap or neural portrait artifacts. Real smartphone photos with portrait smoothing can occasionally spike a single model alone; here ${siglip.toFixed(2)}% ${siglip >= 80 && isFullFake ? "strongly corroborated other AI signals to confirm synthetic origin" : siglip >= 75 && !isFullFake ? "was dampened because corroborating camera/deepfake checks stayed authentic" : "remained low without facial manipulation consensus"}.`,
+    },
+    {
+      metric: "AI-vs-Deepfake-vs-Real (ViT)",
+      value: `${vitAi.toFixed(2)}%`,
+      explanation: `A multi-class Vision Transformer estimating combined Artificial and Deepfake texture probability across the image (natural portraits carry ~42% baseline offset, while >= 60% supports consensus). Measured ${vitAi.toFixed(2)}% ${vitAi >= 60 ? "reinforcing multi-model synthetic confidence" : "within typical or borderline range"}.`,
+    },
+  ];
+
+  if (raiw !== null) {
+    rows.push({
+      metric: "Camera Physics Gatekeeper (raiw)",
+      value: `${raiw.toFixed(2)}% (${breakdown.raiw_detected ? "AI" : "Authentic"})`,
+      explanation: `Uses 512-dimensional sensor, codec, and generator fingerprinting to detect real camera pipelines vs. 10+ AI generators. Low scores (< 35%) normally protect genuine photos from single-model false positives, though unanimous >= 80% full-frame AI detectors override it. Here it scored ${raiw.toFixed(2)}%${breakdown.raiw_source_label ? ` (${breakdown.raiw_source_label})` : ""}.`,
+    });
+  }
+
+  if (faceScore !== null) {
+    rows.push({
+      metric: "Face Region Score",
+      value: `${faceScore.toFixed(2)}%`,
+      explanation: `Combines the inner +5% eye/nose/cheek crop and +22% hairline/jawline boundary crop. Authentic preserved faces stay below 40%, while face swaps or synthetic faces score above 65%. Measured ${faceScore.toFixed(2)}%, ${faceScore >= 65 ? "indicating synthetic or manipulated facial features" : "showing low isolated facial deepfake trace"}.`,
+    });
+  }
+
+  if (bgScore !== null) {
+    rows.push({
+      metric: "Background Region Score",
+      value: `${bgScore.toFixed(2)}%`,
+      explanation: `Samples corner and flank patches outside the subject's face box to detect AI background replacement. Authentic camera backgrounds usually score below 40%; >= 55% points toward generated scenery. Measured ${bgScore.toFixed(2)}%.`,
+    });
+  }
+
+  if (typeof zones.left_border === "number") {
+    const borderSummary = `L:${Number(zones.left_border).toFixed(0)}% R:${Number(zones.right_border).toFixed(0)}% T:${Number(zones.top_border).toFixed(0)}% B:${Number(zones.bottom_border).toFixed(0)}%`;
+    rows.push({
+      metric: "Outer Border Outpainting",
+      value: borderSummary,
+      explanation: `Scores the outer 22% edges of the frame (texture-weighted by Laplacian variance so plain blurry walls don't misfire) to detect AI frame extension / outpainting (>= 62% on multiple textured edges indicates generative expansion). Measured ${borderSummary}.`,
+    });
+  }
+
+  if (boundaryRatio !== null || seamScore !== null) {
+    const elaVal = `${boundaryRatio !== null ? `Ratio ${boundaryRatio.toFixed(3)}` : ""}${boundaryRatio !== null && seamScore !== null ? " | " : ""}${seamScore !== null ? `Seam ${seamScore.toFixed(1)}` : ""}`;
+    rows.push({
+      metric: "ELA & Boundary Seam Ratio",
+      value: elaVal,
+      explanation: `Measures JPEG recompression error differences along the head/shoulder contour and between subject vs. borders. Boundary ELA Ratio near 1.00 (0.85-1.18) reflects uniform camera compression; values outside this range or elevated texture-normalized seam index (>= 32) suggest editing, cut-paste seams, or outpainting. Note: Full-frame AI images can show uniform ELA because the entire image was created in one pass. Measured ${elaVal}.`,
+    });
+  }
+
+  if (fftRatio !== null) {
+    rows.push({
+      metric: "2D FFT Spatial Frequency",
+      value: `Ratio ${Number(fftRatio).toFixed(3)}${spectrumSummary?.mean_magnitude ? ` (Mean ${spectrumSummary.mean_magnitude})` : ""}`,
+      explanation: `Analyzes radial high-to-low frequency energy decay. Natural camera lenses exhibit smooth roll-off (roughly 0.55-0.85); extreme high-frequency drop (< 0.42) or spikes (> 0.92) indicate heavy diffusion smoothing or upsampling artifacts. Measured ${Number(fftRatio).toFixed(3)}.`,
+    });
+  }
+
+  const oem = breakdown.oem_camera_exif || {};
+  const exifLabel = oem.intact
+    ? `Camera EXIF (${oem.make || ""} ${oem.model || ""})`.trim()
+    : breakdown.provenance_status || "No Manifest / Stripped";
+  rows.push({
+    metric: "EXIF / C2PA Provenance",
+    value: exifLabel,
+    explanation: `Checks raw file bytes for cryptographic C2PA Content Credentials, AI tool tags (Google AI, Gemini, Imagen, DALL-E, Firefly), and native smartphone/DSLR ISP EXIF headers. Intact OEM EXIF acts as a soft authenticity prior; missing metadata is common in AI renders and stripped social downloads. Status: ${exifLabel}.`,
+  });
+
+  return rows;
 }
 
 export async function generateForensicPdf({ analysis, originalUrl, user }) {
@@ -183,20 +321,20 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
   }
 
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(18);
+  doc.setFontSize(17);
   doc.setTextColor(15, 23, 42);
   doc.text("Forensic Authenticity Report", titleX, y + 1);
 
-  y += 6.5;
+  y += 6.2;
   const rawTimestamp = analysis.file_details?.timestamp || new Date().toISOString();
   const readableDate = new Date(rawTimestamp).toUTCString();
   doc.setFont("helvetica", "normal");
-  doc.setFontSize(9.5);
+  doc.setFontSize(9);
   doc.setTextColor(71, 85, 105);
   doc.text(`Scan Date/Time: ${readableDate} (${rawTimestamp})`, titleX, y + 1);
 
   if (user?.full_name || user?.email) {
-    y += 4.8;
+    y += 4.6;
     const analystLabel = [user.full_name, user.email ? `(${user.email})` : ""]
       .filter(Boolean)
       .join(" ");
@@ -209,7 +347,7 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
   doc.line(margin, y, pageWidth - margin, y);
   y += 6;
 
-  // Overall Verdict & Synthetic Probability card
+  // Executive Verdict Banner (Page 1)
   const verdictLower = (analysis.verdict || "").toLowerCase();
   const isPartial = verdictLower.includes("partially");
   const isManipulated =
@@ -224,27 +362,111 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
       ? PDF_VERDICT_PALETTE.danger
       : PDF_VERDICT_PALETTE.authentic;
 
+  const friendlyVerdict = getFriendlyVerdictLabel(analysis.verdict, isVideo);
+  const scope = analysis.manipulation_type || analysis.signal_breakdown?.manipulation_type || "None Detected";
+
   doc.setFillColor(...palette.fill);
   doc.setDrawColor(...palette.border);
-  doc.roundedRect(margin, y, contentWidth, 22, 2.5, 2.5, "FD");
+  doc.roundedRect(margin, y, contentWidth, 25, 2.5, 2.5, "FD");
 
   doc.setFont("helvetica", "bold");
   doc.setFontSize(8);
   doc.setTextColor(71, 85, 105);
-  doc.text("OVERALL VERDICT", margin + 5, y + 6.5);
-  doc.text("SYNTHETIC PROBABILITY", pageWidth - margin - 5, y + 6.5, { align: "right" });
+  doc.text("EXECUTIVE VERDICT", margin + 5, y + 6);
+  doc.text("AI LIKELIHOOD", pageWidth - margin - 5, y + 6, { align: "right" });
 
-  doc.setFontSize(12.5);
+  doc.setFontSize(13);
   doc.setTextColor(...palette.text);
-  doc.text(analysis.verdict || "Unknown", margin + 5, y + 15.5);
+  doc.text(friendlyVerdict, margin + 5, y + 13.5);
 
   const probText = isVideo
     ? `${Number(analysis.highest_fake_score).toFixed(2)}% Peak (${Number(
         analysis.average_fake_score
       ).toFixed(2)}% Avg)`
     : `${Number(analysis.synthetic_probability).toFixed(2)}%`;
-  doc.text(probText, pageWidth - margin - 5, y + 15.5, { align: "right" });
-  y += 29;
+  doc.text(probText, pageWidth - margin - 5, y + 13.5, { align: "right" });
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(8.3);
+  doc.setTextColor(51, 65, 85);
+  doc.text(
+    `Technical Classification: ${analysis.verdict || "Unknown"}  |  Manipulation Scope: ${scope}`,
+    margin + 5,
+    y + 20.8
+  );
+  y += 31;
+
+  // Executive Written Summary
+  const narrative = buildFindingsNarrative({
+    analysis,
+    isVideo,
+    highestRiskFrame,
+    spectrumSummary,
+  });
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9.2);
+  const narrativeLines = doc.splitTextToSize(narrative, contentWidth);
+  ensureSpace(12 + narrativeLines.length * 4.4);
+
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text("Executive Summary of Findings", margin, y);
+  y += 5.2;
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9.2);
+  doc.setTextColor(51, 65, 85);
+  doc.text(narrativeLines, margin, y);
+  y += narrativeLines.length * 4.4 + 6;
+
+  // Plain-English 4 Checks Summary (if available)
+  const simpleChecks = Array.isArray(analysis.simple_checks) ? analysis.simple_checks : [];
+  if (simpleChecks.length > 0) {
+    ensureSpace(16);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(10.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text("Plain-English Verification Checks", margin, y);
+    y += 4.5;
+
+    const cCol1 = 48;
+    const cCol2 = 28;
+    const cCol3 = contentWidth - cCol1 - cCol2;
+    simpleChecks.forEach((chk, idx) => {
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.2);
+      const wrappedSum = doc.splitTextToSize(String(chk.summary || ""), cCol3 - 5);
+      const rowH = Math.max(7.2, wrappedSum.length * 3.9 + 3.2);
+      ensureSpace(rowH);
+
+      doc.setDrawColor(226, 232, 240);
+      doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
+      doc.rect(margin, y, contentWidth, rowH, "FD");
+
+      doc.setFont("helvetica", "bold");
+      doc.setTextColor(15, 23, 42);
+      doc.text(String(chk.label || ""), margin + 2.5, y + 4.8);
+
+      const st = String(chk.status || "");
+      if (st === "AI Detected" || st === "AI Tagged") {
+        doc.setTextColor(190, 18, 60);
+      } else if (st === "Suspicious") {
+        doc.setTextColor(180, 83, 9);
+      } else if (st === "Unavailable") {
+        doc.setTextColor(71, 85, 105);
+      } else {
+        doc.setTextColor(4, 120, 87);
+      }
+      doc.text(st, margin + cCol1 + 2.5, y + 4.8);
+
+      doc.setFont("helvetica", "normal");
+      doc.setTextColor(51, 65, 85);
+      doc.text(wrappedSum, margin + cCol1 + cCol2 + 2.5, y + 4.8);
+      y += rowH;
+    });
+    y += 6;
+  }
 
   // Visual Comparison
   ensureSpace(76);
@@ -256,7 +478,7 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
 
   const colGap = 6;
   const colWidth = (contentWidth - colGap) / 2;
-  const boxHeight = 58;
+  const boxHeight = 56;
   const leftCaption = isVideo
     ? `Highest-Risk Frame (#${highestRiskIndex + 1} at ${highestRiskFrame.timestamp} - ${highestRiskFrame.score.toFixed(2)}%)`
     : "Original Uploaded Image";
@@ -282,38 +504,85 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
   );
   y = Math.max(leftBottom, rightBottom) + 7;
 
-  // Short written explanation of findings
-  const narrative = buildFindingsNarrative({
-    analysis,
-    isVideo,
-    highestRiskFrame,
-    spectrumSummary,
-  });
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(9.5);
-  const narrativeLines = doc.splitTextToSize(narrative, contentWidth);
-  ensureSpace(12 + narrativeLines.length * 4.6);
+  // In-Depth Forensic Metrics Table with Plain-English Explanations
+  const breakdown = analysis.signal_breakdown || {};
+  const metricRows = buildInDepthMetricsRows({ analysis, breakdown, spectrumSummary });
+  if (metricRows.length > 0) {
+    const mCol1 = 44;
+    const mCol2 = 34;
+    const mCol3 = contentWidth - mCol1 - mCol2;
 
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(11);
-  doc.setTextColor(15, 23, 42);
-  doc.text("Summary of Findings", margin, y);
-  y += 5.5;
+    const drawMetricsHeader = () => {
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.rect(margin, y, contentWidth, 7.5, "FD");
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8);
+      doc.setTextColor(51, 65, 85);
+      doc.text("Forensic Metric", margin + 2.5, y + 5);
+      doc.text("Measured Value", margin + mCol1 + 2.5, y + 5);
+      doc.text("What This Measures & Interpretation", margin + mCol1 + mCol2 + 2.5, y + 5);
+      y += 7.5;
+    };
 
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(9.5);
-  doc.setTextColor(51, 65, 85);
-  doc.text(narrativeLines, margin, y);
-  y += narrativeLines.length * 4.6 + 6;
+    ensureSpace(22);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(11);
+    doc.setTextColor(15, 23, 42);
+    doc.text("In-Depth Forensic Metrics & Interpretation", margin, y);
+    y += 4.5;
+    drawMetricsHeader();
 
-  // AI Localization Summary (Where AI Detected vs Authentic + Zone Table)
+    metricRows.forEach((row, idx) => {
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(7.8);
+      const wrappedMetric = doc.splitTextToSize(row.metric, mCol1 - 4);
+      doc.setFont("courier", "normal");
+      doc.setFontSize(7.8);
+      const wrappedValue = doc.splitTextToSize(row.value, mCol2 - 4);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(7.8);
+      const wrappedExp = doc.splitTextToSize(row.explanation, mCol3 - 5);
+
+      const lineCount = Math.max(wrappedMetric.length, wrappedValue.length, wrappedExp.length);
+      const rowH = Math.max(9, lineCount * 3.6 + 3.6);
+      if (y + rowH > pageHeight - margin) {
+        doc.addPage();
+        y = margin;
+        drawMetricsHeader();
+      }
+
+      doc.setDrawColor(226, 232, 240);
+      doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
+      doc.rect(margin, y, contentWidth, rowH, "FD");
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(7.8);
+      doc.setTextColor(15, 23, 42);
+      doc.text(wrappedMetric, margin + 2.5, y + 4.4);
+
+      doc.setFont("courier", "normal");
+      doc.setFontSize(7.8);
+      doc.setTextColor(15, 23, 42);
+      doc.text(wrappedValue, margin + mCol1 + 2.5, y + 4.4);
+
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(7.8);
+      doc.setTextColor(51, 65, 85);
+      doc.text(wrappedExp, margin + mCol1 + mCol2 + 2.5, y + 4.4);
+      y += rowH;
+    });
+    y += 6;
+  }
+
+  // AI Localization Summary (Where AI Detected vs Authentic + Spatial Zone Table)
   const fSummary = analysis.forensic_summary;
   if (fSummary) {
     ensureSpace(24);
     doc.setFont("helvetica", "bold");
     doc.setFontSize(11);
     doc.setTextColor(15, 23, 42);
-    doc.text("AI Localization Summary", margin, y);
+    doc.text("Spatial Localization & Zone Breakdown", margin, y);
     y += 5;
 
     const calloutBlocks = [
@@ -322,9 +591,9 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
     ];
     calloutBlocks.forEach((blk) => {
       doc.setFont("helvetica", "normal");
-      doc.setFontSize(9);
+      doc.setFontSize(8.8);
       const wrappedBody = doc.splitTextToSize(String(blk.body), contentWidth - 8);
-      const blkH = Math.max(12, wrappedBody.length * 4.2 + 8);
+      const blkH = Math.max(12, wrappedBody.length * 4.1 + 8);
       ensureSpace(blkH + 2);
       doc.setDrawColor(203, 213, 225);
       doc.setFillColor(248, 250, 252);
@@ -334,7 +603,7 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
       doc.setTextColor(15, 23, 42);
       doc.text(blk.title, margin + 4, y + 5.2);
       doc.setFont("helvetica", "normal");
-      doc.setFontSize(8.8);
+      doc.setFontSize(8.6);
       doc.setTextColor(51, 65, 85);
       doc.text(wrappedBody, margin + 4, y + 10);
       y += blkH + 3;
@@ -402,66 +671,7 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
     }
   }
 
-  // Signal Breakdown Table (Spatial Face vs Background + Dual-Model + C2PA)
-  const breakdown = analysis.signal_breakdown;
-  if (breakdown) {
-    const signalRows = [
-      ["Manipulation Scope", breakdown.manipulation_type || analysis.manipulation_type || "None Detected"],
-    ];
-    if (typeof breakdown.face_synthetic_score === "number") {
-      signalRows.push(["Face Region Score", `${Number(breakdown.face_synthetic_score).toFixed(2)}%`]);
-    }
-    if (typeof breakdown.background_synthetic_score === "number") {
-      signalRows.push(["Background Region Score", `${Number(breakdown.background_synthetic_score).toFixed(2)}%`]);
-    }
-    signalRows.push(
-      [
-        "Full-Image AI Detector",
-        `${Number(breakdown.ai_detector_score ?? breakdown.vit_ai_score ?? 0).toFixed(2)}%`,
-      ],
-      ["Deepfake Model (SigLIP)", `${Number(breakdown.siglip_score ?? 0).toFixed(2)}%`],
-      ["C2PA / AI Provenance", breakdown.provenance_status || "No Manifest / Stripped"]
-    );
-    if (typeof breakdown.boundary_ela_ratio === "number") {
-      signalRows.push(["Boundary ELA Ratio", String(breakdown.boundary_ela_ratio)]);
-    }
-
-    ensureSpace(14 + signalRows.length * 8);
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(11);
-    doc.setTextColor(15, 23, 42);
-    doc.text("Multi-Signal Forensic Breakdown", margin, y);
-    y += 4.5;
-
-    const sigLabelW = 76;
-    const sigValW = contentWidth - sigLabelW;
-    signalRows.forEach(([sigLabel, sigVal], idx) => {
-      doc.setFont("courier", "normal");
-      doc.setFontSize(8.5);
-      const wrappedSig = doc.splitTextToSize(String(sigVal), sigValW - 6);
-      const rowH = Math.max(7.5, wrappedSig.length * 4.2 + 3.4);
-      ensureSpace(rowH);
-
-      doc.setDrawColor(226, 232, 240);
-      doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
-      doc.rect(margin, y, sigLabelW, rowH, "FD");
-      doc.rect(margin + sigLabelW, y, sigValW, rowH, "FD");
-
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(8.5);
-      doc.setTextColor(51, 65, 85);
-      doc.text(sigLabel, margin + 3, y + 5);
-
-      doc.setFont("courier", "normal");
-      doc.setFontSize(8.5);
-      doc.setTextColor(15, 23, 42);
-      doc.text(wrappedSig, margin + sigLabelW + 3, y + 5);
-      y += rowH;
-    });
-    y += 6;
-  }
-
-  // File Provenance Table
+  // Chain of Custody / File Provenance Table
   const details = analysis.file_details || {};
   const provenanceRows = [
     ["Filename", details.filename || "N/A"],
@@ -483,7 +693,7 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(11);
   doc.setTextColor(15, 23, 42);
-  doc.text("File Provenance", margin, y);
+  doc.text("File Provenance & Chain of Custody", margin, y);
   y += 4.5;
 
   const drawProvenanceHeader = () => {
@@ -502,9 +712,9 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
 
   provenanceRows.forEach(([label, rawValue]) => {
     doc.setFont("courier", "normal");
-    doc.setFontSize(8.5);
+    doc.setFontSize(8.2);
     const wrappedVal = doc.splitTextToSize(String(rawValue), valueColW - 6);
-    const rowHeight = Math.max(8, wrappedVal.length * 4.2 + 3.6);
+    const rowHeight = Math.max(8, wrappedVal.length * 4.1 + 3.6);
 
     if (y + rowHeight > pageHeight - margin) {
       doc.addPage();
@@ -523,7 +733,7 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
     doc.text(label, margin + 3, y + 5.2);
 
     doc.setFont("courier", "normal");
-    doc.setFontSize(8.3);
+    doc.setFontSize(8.2);
     doc.setTextColor(15, 23, 42);
     doc.text(wrappedVal, margin + labelColW + 3, y + 5.2);
 
@@ -544,7 +754,7 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
       doc.setTextColor(51, 65, 85);
       doc.text("Frame", margin + 3, y + 5);
       doc.text("Timestamp", margin + colWidths[0] + 3, y + 5);
-      doc.text("Fake Score", margin + colWidths[0] + colWidths[1] + 3, y + 5);
+      doc.text("AI Likelihood", margin + colWidths[0] + colWidths[1] + 3, y + 5);
       doc.text(
         "Frame Assessment",
         margin + colWidths[0] + colWidths[1] + colWidths[2] + 3,

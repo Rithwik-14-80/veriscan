@@ -1,5 +1,6 @@
 """Modal serverless ASGI deployment entrypoint for the VeriScan FastAPI backend."""
 
+import os
 from pathlib import Path
 
 import modal
@@ -7,6 +8,8 @@ import modal
 BACKEND_DIR = Path(__file__).resolve().parent
 REQUIREMENTS_PATH = BACKEND_DIR / "requirements.txt"
 HF_CACHE_DIR = "/root/.cache/huggingface"
+# Set VERISCAN_MODAL_GPU=T4 when deploying for ~1s float16 GPU inference.
+MODAL_GPU = os.getenv("VERISCAN_MODAL_GPU") or None
 
 app = modal.App("veriscan-backend")
 
@@ -17,16 +20,26 @@ model_cache_volume = modal.Volume.from_name(
 
 veriscan_secrets = modal.Secret.from_name("veriscan-secrets")
 
-image = (
+base_image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("ffmpeg", "libgl1", "libglib2.0-0", "ca-certificates")
-    .pip_install("torch", index_url="https://download.pytorch.org/whl/cpu")
+)
+torch_image = (
+    base_image.pip_install("torch")
+    if MODAL_GPU
+    else base_image.pip_install("torch", index_url="https://download.pytorch.org/whl/cpu")
+)
+
+image = (
+    torch_image
     .pip_install("raiw-source-classify>=0.13.0")
     .pip_install_from_requirements(str(REQUIREMENTS_PATH))
     .env(
         {
             "HF_HOME": HF_CACHE_DIR,
             "HF_HUB_DISABLE_XET": "1",
+            "OMP_NUM_THREADS": "4",
+            "MKL_NUM_THREADS": "4",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
         }
@@ -58,6 +71,7 @@ image = (
     image=image,
     secrets=[veriscan_secrets],
     volumes={HF_CACHE_DIR: model_cache_volume},
+    gpu=MODAL_GPU,
     memory=8192,
     cpu=2.0,
     timeout=300,

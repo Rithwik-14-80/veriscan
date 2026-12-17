@@ -1,0 +1,36 @@
+/* Isolated host anchor for VeriScan Shadow DOM overlay */
+#veriscan-floating-host {
+  all: initial;
+  position: fixed !important;
+  top: 16px !important;
+  right: 16px !important;
+  width: 360px !important;
+  max-width: calc(100vw - 32px) !important;
+  max-height: calc(100vh - 32px) !important;
+  overflow-y: auto !important;
+  display: block !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  z-index: 2147483647 !important;
+  pointer-events: auto !important;
+}
+
+/* Isolated host anchor for hover Scan with VeriScan corner badge */
+#veriscan-hover-root {
+  all: initial;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 2147483646;
+  pointer-events: none;
+}
+
+.veriscan-toast,
+.veriscan-card {
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  background: #0f1613;
+  color: #f1f5f9;
+  border: 1px solid #1c2a24;
+  border-radius: 14px;
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.55);
+}

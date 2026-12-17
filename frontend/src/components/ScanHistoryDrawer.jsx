@@ -3,7 +3,7 @@ import { Film, FileImage, History, Loader2, RefreshCw, Trash2, X } from "lucide-
 
 function verdictBadgeClasses(verdict) {
   const lower = (verdict || "").toLowerCase();
-  if (lower.includes("partially")) {
+  if (lower.includes("partially") || lower.includes("suspicious")) {
     return "border-[#FBBF24]/40 bg-[#FBBF24]/14 text-[#FBBF24]";
   }
   if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) {

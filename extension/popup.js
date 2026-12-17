@@ -1,0 +1,429 @@
+const healthDot = document.getElementById("health-dot");
+const healthText = document.getElementById("health-text");
+const modeUrlLabel = document.getElementById("mode-url-label");
+const btnProd = document.getElementById("btn-prod");
+const btnLocal = document.getElementById("btn-local");
+const dropzone = document.getElementById("dropzone");
+const fileInput = document.getElementById("file-input");
+const popupResult = document.getElementById("popup-result");
+const historyList = document.getElementById("history-list");
+const clearHistoryBtn = document.getElementById("clear-history");
+const latestScanCard = document.getElementById("latest-scan-card");
+const latestScanBody = document.getElementById("latest-scan-body");
+const clearLatestBtn = document.getElementById("clear-latest");
+
+let currentHistoryItems = [];
+let activeScanId = null;
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function safeNumber(val, fallback = 0) {
+  const num = Number(val);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function decodeFilename(raw) {
+  const str = String(raw || "");
+  if (!str) return "";
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
+function getToneClass(verdict) {
+  const lower = (verdict || "").toLowerCase();
+  if (lower.includes("partially") || lower.includes("suspicious")) return "amber";
+  if (
+    lower.includes("manipulated") ||
+    lower.includes("ai-generated") ||
+    lower.includes("deepfake")
+  ) {
+    return "crimson";
+  }
+  return "emerald";
+}
+
+function getFriendlyVerdict(verdict) {
+  const lower = (verdict || "").toLowerCase();
+  if (lower.includes("partially")) return "Partially AI-Edited";
+  if (lower.includes("suspicious")) return "Suspicious / Needs Review";
+  if (
+    lower.includes("manipulated") ||
+    lower.includes("ai-generated") ||
+    lower.includes("deepfake")
+  ) {
+    return "Likely AI-Generated";
+  }
+  return "Likely Authentic";
+}
+
+function formatScanSeconds(ms) {
+  if (typeof ms !== "number" || Number.isNaN(ms) || ms <= 0) return "";
+  const secs = ms / 1000;
+  return secs < 1 ? `${secs.toFixed(2)}s` : `${secs.toFixed(1)}s`;
+}
+
+function getCheckPillSpec(status) {
+  if (status === "AI Detected" || status === "AI Tagged") {
+    return { text: "AI Detected", cls: "ai" };
+  }
+  if (status === "Suspicious") {
+    return { text: "Needs Review", cls: "warn" };
+  }
+  if (status === "Unavailable") {
+    return { text: "No Camera Data", cls: "neutral" };
+  }
+  return { text: "Looks Real", cls: "real" };
+}
+
+function buildFallbackChecks(record) {
+  const sb = record.signal_breakdown || {};
+  const vLower = (record.verdict || "").toLowerCase();
+  const isFullAi = !vLower.includes("partially") && (vLower.includes("manipulated") || vLower.includes("ai-generated") || vLower.includes("deepfake"));
+  const isPartial = vLower.includes("partially");
+  return [
+    {
+      label: "Whole-Image AI Check",
+      status: isFullAi ? "AI Detected" : isPartial ? "Suspicious" : "Authentic",
+      summary: isFullAi
+        ? "Full-image detectors found strong AI synthesis signals."
+        : isPartial
+          ? "Mixed signals: partial manipulation detected."
+          : "Overall structure matches a genuine photo.",
+    },
+    {
+      label: "Face & Subject Check",
+      status: Number(sb.face_synthetic_score || 0) >= 65 ? "AI Detected" : "Authentic",
+      summary:
+        Number(sb.face_synthetic_score || 0) >= 65
+          ? "Facial manipulation or deepfake anomalies found."
+          : "No facial deepfake anomalies detected.",
+    },
+    {
+      label: "Background & Edges Check",
+      status: Number(sb.background_synthetic_score || 0) >= 55 || isFullAi ? "AI Detected" : "Authentic",
+      summary:
+        Number(sb.background_synthetic_score || 0) >= 55 || isFullAi
+          ? "Background or outer borders show synthetic patterns."
+          : "Background textures appear natural.",
+    },
+    {
+      label: "Camera Origin & Metadata",
+      status: sb.provenance_ai_detected ? "AI Tagged" : sb.oem_camera_exif?.intact ? "Verified" : "Unavailable",
+      summary: sb.provenance_ai_detected
+        ? "Embedded credentials reference AI tools."
+        : sb.oem_camera_exif?.intact
+          ? "Original camera metadata preserved."
+          : "No camera metadata found in file.",
+    },
+  ];
+}
+
+function renderModeUI(mode) {
+  const isLocal = mode === "local";
+  btnProd.classList.toggle("active", !isLocal);
+  btnLocal.classList.toggle("active", isLocal);
+  modeUrlLabel.textContent = isLocal ? "localhost:8001" : "Modal Cloud";
+}
+
+function checkHealth() {
+  healthDot.className = "dot warming";
+  healthText.textContent = "Checking...";
+  chrome.runtime.sendMessage({ type: "VERISCAN_HEALTH_CHECK" }, (res) => {
+    if (chrome.runtime.lastError || !res) {
+      healthDot.className = "dot offline";
+      healthText.textContent = "Offline";
+      return;
+    }
+    if (res.status === "online") {
+      healthDot.className = "dot online";
+      healthText.textContent = "Online";
+    } else if (res.status === "warming" || res.status === "sleeping") {
+      healthDot.className = "dot warming";
+      healthText.textContent = res.status === "sleeping" ? "Idle (Cold Start)" : "Warming...";
+    } else {
+      healthDot.className = "dot offline";
+      healthText.textContent = "Offline";
+    }
+  });
+}
+
+function renderLatestScan(record) {
+  if (!record || !record.verdict) {
+    latestScanCard.style.display = "none";
+    latestScanBody.innerHTML = "";
+    activeScanId = null;
+    return;
+  }
+
+  activeScanId = record.id || null;
+  latestScanCard.style.display = "block";
+
+  const tone = getToneClass(record.verdict);
+  const friendlyTitle = getFriendlyVerdict(record.verdict);
+  const rawProb = Number(record.synthetic_probability ?? record.ai_probability ?? 0);
+  const prob = Number.isFinite(rawProb) ? Math.min(100, Math.max(0, rawProb)) : 0;
+  const scope = record.manipulation_scope || record.manipulation_type || "None Detected";
+  const sb = record.signal_breakdown || {};
+  const fs = record.forensic_summary || {};
+  const fd = record.file_details || {};
+  const thumb = record.thumbnailUrl || (record.sourceUrl && record.sourceUrl !== "local_upload" ? record.sourceUrl : "");
+  const scanTime = formatScanSeconds(record.processing_ms);
+  const metaParts = [fd.resolution || "", scanTime ? `Scanned in ${scanTime}` : ""].filter(Boolean);
+  const checks =
+    Array.isArray(record.simple_checks) && record.simple_checks.length > 0
+      ? record.simple_checks
+      : buildFallbackChecks(record);
+
+  const checksHtml = checks
+    .map((item) => {
+      const pill = getCheckPillSpec(item.status);
+      return `
+        <div class="check-item">
+          <div class="row-between">
+            <span style="font-size: 11.5px; font-weight: 600; color: var(--text-primary);">${escapeHtml(item.label)}</span>
+            <span class="check-pill ${pill.cls}">${escapeHtml(pill.text)}</span>
+          </div>
+          <div class="hint" style="margin-top: 2px;">${escapeHtml(item.summary)}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  latestScanBody.innerHTML = `
+    <div class="verdict-banner ${tone}">
+      <div style="display: flex; align-items: center; gap: 9px; min-width: 0;">
+        ${thumb ? `<img class="latest-thumb" src="${escapeHtml(thumb)}" alt="Scanned image" />` : ""}
+        <div>
+          <div class="big-pct ${tone}">${prob.toFixed(1)}%</div>
+          <div class="brand-sub" style="margin-top: 2px;">AI Likelihood</div>
+        </div>
+      </div>
+      <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 4px;">
+        <span class="verdict-pill-tag ${tone}">${escapeHtml(friendlyTitle)}</span>
+        ${scanTime ? `<span class="brand-sub" style="font-family: ui-monospace, monospace;">${escapeHtml(scanTime)}</span>` : ""}
+      </div>
+    </div>
+
+    <div class="prob-box">
+      <div class="row-between">
+        <span class="history-name" style="max-width: 220px;">${escapeHtml(decodeFilename(record.filename) || "Scanned Image")}</span>
+        <span class="brand-sub">${escapeHtml(fd.resolution || "")}</span>
+      </div>
+      <div class="bar-track">
+        <div class="bar-fill ${tone}" style="width: ${prob.toFixed(1)}%;"></div>
+      </div>
+      <div class="hint" style="margin-top: 6px; color: var(--text-primary);">Scope: ${escapeHtml(scope)}</div>
+    </div>
+
+    <div class="checks-card">
+      ${checksHtml}
+    </div>
+
+    <div class="details-wrap">
+      <button type="button" class="details-toggle" id="popup-details-btn" aria-expanded="false">
+        <span>Technical Details</span>
+        <span id="popup-details-arrow">&#9662;</span>
+      </button>
+      <div class="details-panel" id="popup-details-panel">
+        <div class="kv-row"><span>Model Verdict</span><span class="kv-val">${escapeHtml(record.verdict)}</span></div>
+        <div class="kv-row"><span>Full-Image AI</span><span class="kv-val">${safeNumber(sb.ai_detector_score, 0).toFixed(1)}%${sb.raw_model_scores?.full_image_ai !== undefined ? ` (raw ${safeNumber(sb.raw_model_scores.full_image_ai, 0).toFixed(1)}%)` : ""}</span></div>
+        <div class="kv-row"><span>Deepfake SigLIP</span><span class="kv-val">${safeNumber(sb.siglip_score, 0).toFixed(1)}%${sb.raw_model_scores?.deepfake_siglip !== undefined ? ` (raw ${safeNumber(sb.raw_model_scores.deepfake_siglip, 0).toFixed(1)}%)` : ""}</span></div>
+        <div class="kv-row"><span>AI-vs-DF-vs-Real</span><span class="kv-val">${safeNumber(sb.vit_ai_score, 0).toFixed(1)}%</span></div>
+        <div class="kv-row"><span>RAIW Source</span><span class="kv-val">${safeNumber(sb.raiw_source_score, 0).toFixed(1)}% (${escapeHtml(sb.raiw_status || (sb.raiw_detected ? "AI" : "Inconclusive / Unknown"))})</span></div>
+        <div class="kv-row"><span>EXIF Status</span><span class="kv-val">${escapeHtml(sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped"))}</span></div>
+        <div class="kv-row"><span>Face / Background</span><span class="kv-val">${safeNumber(sb.face_synthetic_score ?? record.face_score, 0).toFixed(1)}% / ${safeNumber(sb.background_synthetic_score ?? record.background_score, 0).toFixed(1)}%</span></div>
+        ${fs.where_ai_included ? `<div class="hint" style="margin-top: 6px;"><strong style="color: var(--text-primary);">Where AI Detected:</strong> ${escapeHtml(fs.where_ai_included)}</div>` : ""}
+        ${fs.where_authentic ? `<div class="hint" style="margin-top: 4px;"><strong style="color: var(--text-primary);">Where Authentic:</strong> ${escapeHtml(fs.where_authentic)}</div>` : ""}
+      </div>
+    </div>
+  `;
+
+  const imgEl = latestScanBody.querySelector(".latest-thumb");
+  if (imgEl) {
+    imgEl.addEventListener("error", () => {
+      imgEl.style.display = "none";
+    });
+  }
+
+  const toggleBtn = document.getElementById("popup-details-btn");
+  const detailsPanel = document.getElementById("popup-details-panel");
+  const arrow = document.getElementById("popup-details-arrow");
+  if (toggleBtn && detailsPanel) {
+    toggleBtn.addEventListener("click", () => {
+      const open = detailsPanel.classList.toggle("open");
+      toggleBtn.setAttribute("aria-expanded", String(open));
+      if (arrow) arrow.textContent = open ? "\u25B4" : "\u25BE";
+    });
+  }
+}
+
+function renderHistory(items) {
+  currentHistoryItems = Array.isArray(items) ? items.slice(0, 10) : [];
+  if (currentHistoryItems.length === 0) {
+    historyList.innerHTML = `<div class="hint">No images scanned yet.</div>`;
+    return;
+  }
+  historyList.innerHTML = currentHistoryItems
+    .map((item, idx) => {
+      const tone = getToneClass(item.verdict);
+      const prob = Math.min(100, Math.max(0, safeNumber(item.synthetic_probability ?? item.ai_probability, 0))).toFixed(1);
+      const thumb = item.thumbnailUrl || "";
+      const isActive = activeScanId && item.id === activeScanId;
+      return `
+        <button type="button" class="history-item ${isActive ? "active" : ""}" data-history-idx="${idx}">
+          <div class="history-left">
+            ${thumb ? `<img class="history-thumb" src="${escapeHtml(thumb)}" alt="" />` : ""}
+            <div style="min-width: 0;">
+              <div class="history-name">${escapeHtml(decodeFilename(item.filename) || "image")}</div>
+              <div class="history-scope">${escapeHtml(item.manipulation_scope || item.verdict)}</div>
+            </div>
+          </div>
+          <span class="score-pill ${tone}">${prob}%</span>
+        </button>
+      `;
+    })
+    .join("");
+
+  historyList.querySelectorAll(".history-thumb").forEach((imgEl) => {
+    imgEl.addEventListener("error", () => {
+      imgEl.style.display = "none";
+    });
+  });
+
+  historyList.querySelectorAll(".history-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-history-idx"));
+      const selected = currentHistoryItems[idx];
+      if (!selected) return;
+      renderLatestScan(selected);
+      renderHistory(currentHistoryItems);
+    });
+  });
+}
+
+function loadState() {
+  chrome.storage.local.get(["backendMode", "latestScan", "scanHistory"], (data) => {
+    const mode = data.backendMode === "local" ? "local" : "production";
+    renderModeUI(mode);
+    const items = Array.isArray(data.scanHistory) ? data.scanHistory : [];
+    const activeRecord = data.latestScan || items[0] || null;
+    renderLatestScan(activeRecord);
+    renderHistory(items);
+    checkHealth();
+  });
+}
+
+function setMode(mode) {
+  chrome.storage.local.set({ backendMode: mode }, () => {
+    renderModeUI(mode);
+    checkHealth();
+  });
+}
+
+btnProd.addEventListener("click", () => setMode("production"));
+btnLocal.addEventListener("click", () => setMode("local"));
+
+clearLatestBtn.addEventListener("click", () => {
+  chrome.storage.local.remove("latestScan", () => {
+    renderLatestScan(null);
+    renderHistory(currentHistoryItems);
+    chrome.runtime.sendMessage({ type: "VERISCAN_CLEAR_BADGE" });
+  });
+});
+
+clearHistoryBtn.addEventListener("click", () => {
+  chrome.storage.local.set({ scanHistory: [], latestScan: null }, () => {
+    renderLatestScan(null);
+    renderHistory([]);
+    chrome.runtime.sendMessage({ type: "VERISCAN_CLEAR_BADGE" });
+  });
+});
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local") return;
+  if (changes.latestScan || changes.scanHistory) {
+    chrome.storage.local.get(["latestScan", "scanHistory"], (data) => {
+      const items = Array.isArray(data.scanHistory) ? data.scanHistory : [];
+      const activeRecord = data.latestScan || null;
+      renderLatestScan(activeRecord);
+      renderHistory(items);
+    });
+  }
+});
+
+function showInlineStatus(html, isError = false) {
+  popupResult.style.display = "block";
+  popupResult.className = isError ? "status-box error" : "status-box";
+  popupResult.innerHTML = html;
+}
+
+async function scanLocalFile(file) {
+  if (!file || !file.type.startsWith("image/")) {
+    showInlineStatus("Please select a valid image file (JPG, PNG, or WEBP).", true);
+    return;
+  }
+  showInlineStatus(`Analyzing <strong>${escapeHtml(file.name)}</strong>...`);
+
+  const buffer = await file.arrayBuffer();
+  const bytes = Array.from(new Uint8Array(buffer));
+
+  chrome.runtime.sendMessage(
+    {
+      type: "VERISCAN_SCAN_FILE",
+      filename: file.name,
+      mimeType: file.type,
+      bytes,
+    },
+    (res) => {
+      if (chrome.runtime.lastError || !res) {
+        showInlineStatus("Extension service worker unreachable. Please retry.", true);
+        return;
+      }
+      if (!res.ok) {
+        showInlineStatus(escapeHtml(res.message || "Analysis failed."), true);
+        return;
+      }
+
+      popupResult.style.display = "none";
+      popupResult.innerHTML = "";
+      loadState();
+    }
+  );
+}
+
+dropzone.addEventListener("click", () => fileInput.click());
+dropzone.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    fileInput.click();
+  }
+});
+dropzone.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  dropzone.classList.add("dragover");
+});
+dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+dropzone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dropzone.classList.remove("dragover");
+  if (e.dataTransfer?.files?.[0]) {
+    scanLocalFile(e.dataTransfer.files[0]);
+  }
+});
+fileInput.addEventListener("change", (e) => {
+  if (e.target.files?.[0]) {
+    scanLocalFile(e.target.files[0]);
+    e.target.value = "";
+  }
+});
+
+loadState();

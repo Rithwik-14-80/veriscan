@@ -24,8 +24,11 @@ load_dotenv(dotenv_path=ENV_PATH)
 
 SCAN_RATE_LIMIT_MAX = 15
 SCAN_RATE_LIMIT_LOCAL_MAX = int(os.getenv("SCAN_RATE_LIMIT_LOCAL_MAX", "200"))
+EXTENSION_RATE_LIMIT_MAX = int(os.getenv("EXTENSION_RATE_LIMIT_MAX", "30"))
+EXTENSION_RATE_LIMIT_LOCAL_MAX = int(os.getenv("EXTENSION_RATE_LIMIT_LOCAL_MAX", "200"))
 SCAN_RATE_LIMIT_WINDOW_SECONDS = 3600.0
 _user_scan_timestamps: dict[str, list[float]] = {}
+_ext_ip_timestamps: dict[str, list[float]] = {}
 _scan_rate_lock = Lock()
 
 
@@ -101,6 +104,40 @@ def check_scan_rate_limit(uid: str, request: Request | None = None) -> None:
             )
         recent.append(now)
         _user_scan_timestamps[uid] = recent
+
+
+def _extract_client_ip(request: Request) -> str:
+    """Resolve caller IP safely from X-Forwarded-For (proxy) or socket client host."""
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        first_ip = forwarded.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    if request.client and request.client.host:
+        return request.client.host.strip()
+    return "unknown"
+
+
+def check_extension_ip_rate_limit(request: Request) -> None:
+    """Enforce per-IP hourly limit for extension scans (200/hr local dev, 30/hr production)."""
+    max_scans = (
+        EXTENSION_RATE_LIMIT_LOCAL_MAX
+        if _is_local_dev_request(request)
+        else EXTENSION_RATE_LIMIT_MAX
+    )
+    client_ip = _extract_client_ip(request)
+    now = time.monotonic()
+    cutoff = now - SCAN_RATE_LIMIT_WINDOW_SECONDS
+    with _scan_rate_lock:
+        recent = [ts for ts in _ext_ip_timestamps.get(client_ip, []) if ts > cutoff]
+        if len(recent) >= max_scans:
+            _ext_ip_timestamps[client_ip] = recent
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Extension scan rate limit exceeded ({max_scans} scans per hour). Please try again later.",
+            )
+        recent.append(now)
+        _ext_ip_timestamps[client_ip] = recent
 
 
 def get_current_user(

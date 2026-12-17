@@ -13,7 +13,6 @@ import ReactiveButton from "./components/ReactiveButton.jsx";
 import LegalModal from "./components/LegalModal.jsx";
 import UploadPanel from "./components/UploadPanel.jsx";
 import VerdictCard from "./components/VerdictCard.jsx";
-import LocalizationSummaryPanel from "./components/LocalizationSummaryPanel.jsx";
 import ImageCompareViewer from "./components/ImageCompareViewer.jsx";
 import TemporalAnalysisStrip from "./components/TemporalAnalysisStrip.jsx";
 import FrequencyChart from "./components/FrequencyChart.jsx";
@@ -54,6 +53,7 @@ export default function App() {
   const [analysis, setAnalysis] = useState(null);
   const [selectedFrameIndex, setSelectedFrameIndex] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
+  const [scanStage, setScanStage] = useState(0);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [loadingKind, setLoadingKind] = useState("image");
   const [error, setError] = useState("");
@@ -106,6 +106,20 @@ export default function App() {
     setIsHistoryOpen(false);
     setError("");
   }, [sessionGeneration]);
+
+  useEffect(() => {
+    if (!isLoading) {
+      setScanStage(0);
+      return undefined;
+    }
+    setScanStage(0);
+    const t1 = setTimeout(() => setScanStage(1), 550);
+    const t2 = setTimeout(() => setScanStage(2), 2000);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [isLoading]);
 
   const handleAnalyzeFile = async (file) => {
     const videoUpload = isVideoFile(file);
@@ -342,21 +356,25 @@ export default function App() {
               onFileSelect={handleAnalyzeFile}
               isLoading={isLoading}
               loadingKind={loadingKind}
+              scanStage={scanStage}
               error={error}
               selectedFileName={selectedFileName}
             />
             <VerdictCard
               verdict={analysis?.verdict}
               syntheticProbability={analysis?.synthetic_probability}
+              manipulationType={analysis?.manipulation_type}
               averageFakeScore={analysis?.average_fake_score}
               highestFakeScore={analysis?.highest_fake_score}
               signalBreakdown={analysis?.signal_breakdown}
+              simpleChecks={analysis?.simple_checks}
+              forensicSummary={analysis?.forensic_summary}
+              spectrumSummary={activeSpectrum?.summary}
+              processingMs={analysis?.processing_ms}
               isVideo={isVideoResult}
               isLoading={isLoading}
-            />
-            <LocalizationSummaryPanel
-              forensicSummary={analysis?.forensic_summary}
-              verdict={analysis?.verdict}
+              onDownloadPdf={handleDownloadPdf}
+              isExportingPdf={isExportingPdf}
             />
           </div>
 
