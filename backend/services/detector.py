@@ -4,27 +4,217 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import copy
+import io
 import json
 import logging
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 from raiw_source_classify import SourceClassifier
 import torch
 from transformers import AutoImageProcessor, AutoModelForImageClassification
 
-from forensics import compute_perimeter_forensics
+from forensics import (
+    compute_frequency_spectrum,
+    compute_perimeter_forensics,
+    extract_file_details,
+    generate_ela_heatmap_base64,
+)
+from services.metadata import inspect_raw_provenance, scan_pil_exif_for_ai
+
+Image.MAX_IMAGE_PIXELS = 25_000_000
 
 logger = logging.getLogger("veriscan.detector")
+
+DETECTOR_LOGIC_VERSION = "2.2.0"
+MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
+ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
 
 AI_DETECTOR_MODEL_ID = "Ateeqq/ai-vs-human-image-detector"
 DEEPFAKE_MODEL_ID = "prithivMLmods/deepfake-detector-model-v1"
 VIT_MODEL_ID = "prithivMLmods/AI-vs-Deepfake-vs-Real"
+
+
+class ImageValidationError(Exception):
+    """Typed upload validation error mapping cleanly to HTTP 400/413."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _resolve_backend_env() -> str:
+    """Identify whether inference is running on Modal cloud or local FastAPI."""
+    env_mode = os.getenv("ENV", "").strip().lower()
+    if (
+        env_mode == "production"
+        or os.getenv("MODAL_IMAGE_ID")
+        or os.getenv("MODAL_TASK_ID")
+        or os.getenv("MODAL_ENVIRONMENT")
+    ):
+        return "modal"
+    return "local"
+
+
+def validate_and_load_image_bytes(
+    raw_bytes: bytes,
+    filename: str,
+) -> tuple[Image.Image, np.ndarray, dict[str, Any], dict[str, Any]]:
+    """Verify <=10MB size, magic bytes, JPEG/PNG/WEBP format, <=25MP pixels, and raw provenance."""
+    if not raw_bytes:
+        raise ImageValidationError(400, "Uploaded image is empty.")
+    if len(raw_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+        raise ImageValidationError(413, "Image exceeds the 10 MB maximum size limit.")
+
+    # Inspect raw bytes for C2PA/XMP BEFORE Pillow opens or decodes the image.
+    provenance = inspect_raw_provenance(raw_bytes=raw_bytes, filename=filename)
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as verify_img:
+            fmt = (verify_img.format or "").upper()
+            if fmt not in ALLOWED_IMAGE_FORMATS:
+                raise ImageValidationError(
+                    400,
+                    "Unsupported image format. Only JPEG, PNG, and WEBP images are allowed.",
+                )
+            verify_img.verify()
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            fmt = (img.format or "").upper()
+            if fmt not in ALLOWED_IMAGE_FORMATS:
+                raise ImageValidationError(
+                    400,
+                    "Unsupported image format. Only JPEG, PNG, and WEBP images are allowed.",
+                )
+            if (img.width * img.height) > Image.MAX_IMAGE_PIXELS:
+                raise ImageValidationError(
+                    413,
+                    "Image resolution exceeds the 25 megapixel safety limit.",
+                )
+            file_details = extract_file_details(
+                raw_bytes=raw_bytes,
+                filename=filename,
+                pil_image=img,
+            )
+            provenance = scan_pil_exif_for_ai(img, file_details["exif_info"], provenance)
+            oriented = ImageOps.exif_transpose(img)
+            rgb_pil = oriented.convert("RGB")
+    except ImageValidationError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ImageValidationError(
+            413,
+            "Image resolution exceeds the 25 megapixel safety limit.",
+        ) from exc
+    except (UnidentifiedImageError, SyntaxError, OSError, ValueError) as exc:
+        raise ImageValidationError(
+            400,
+            "Uploaded file is not a valid JPEG, PNG, or WEBP image.",
+        ) from exc
+
+    image_rgb = np.asarray(rgb_pil, dtype=np.uint8)
+    return rgb_pil, image_rgb, file_details, provenance
+
+
+def analyze_image_bytes(
+    raw_bytes: bytes,
+    filename: str,
+    include_visuals: bool = True,
+    *,
+    detector: Any,
+    visual_fn: Callable[[np.ndarray, str], tuple[str, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Single deterministic image analysis pipeline shared by Web (/api/v1/analyze) and Extension."""
+    rgb_pil, image_rgb, file_details, provenance = validate_and_load_image_bytes(raw_bytes, filename)
+    sha256_hash = file_details["sha256_hash"]
+    backend_env = _resolve_backend_env()
+
+    using_hooks = hasattr(detector, "__dict__") and (
+        ("_infer_region" in detector.__dict__) or ("_infer_raiw" in detector.__dict__)
+    )
+    cache_obj = getattr(detector, "_bytes_cache", None)
+    cache_lock = getattr(detector, "_cache_lock", None)
+    cache_key = (DETECTOR_LOGIC_VERSION, sha256_hash, bool(include_visuals))
+
+    if cache_obj is not None and cache_lock is not None and not using_hooks:
+        with cache_lock:
+            cached = cache_obj.get(cache_key)
+            if cached is not None:
+                cache_obj.move_to_end(cache_key)
+                logger.info("BYTES_CACHE_HIT version=%s visuals=%s", DETECTOR_LOGIC_VERSION, include_visuals)
+                out = copy.deepcopy(cached)
+                out["file_details"] = file_details
+                out["provenance"] = provenance
+                return out
+
+    detection = detector.analyze_image_spatial(
+        rgb_pil=rgb_pil,
+        image_rgb=image_rgb,
+        provenance=provenance,
+        label=filename,
+    )
+
+    heatmap_image = None
+    frequency_spectrum = None
+    if include_visuals:
+        if visual_fn is not None:
+            heatmap_image, frequency_spectrum = visual_fn(image_rgb, sha256_hash)
+        else:
+            heatmap_image = generate_ela_heatmap_base64(image_rgb)
+            frequency_spectrum = compute_frequency_spectrum(image_rgb)
+
+    forensic_summary = detection.get("forensic_summary") or {}
+    signal_breakdown = dict(detection.get("signal_breakdown") or {})
+    technical_details = dict(detection.get("technical_details") or {})
+    if not technical_details:
+        technical_details = {
+            "logic_version": DETECTOR_LOGIC_VERSION,
+            "backend_env": backend_env,
+            "full_image_ai": signal_breakdown.get("ai_detector_score", 0.0),
+            "deepfake_siglip": signal_breakdown.get("siglip_score", 0.0),
+            "ai_vs_df_synthetic": signal_breakdown.get("vit_ai_score", 0.0),
+            "raiw_score": signal_breakdown.get("raiw_source_score", 0.0),
+            "raiw_status": signal_breakdown.get("raiw_status", "Inconclusive / Unknown"),
+            "face_ai": signal_breakdown.get("face_synthetic_score", 0.0),
+            "border_ai": signal_breakdown.get("background_synthetic_score", 0.0),
+            "exif_status": signal_breakdown.get("exif_status", "Missing / Stripped"),
+        }
+    signal_breakdown.setdefault("logic_version", DETECTOR_LOGIC_VERSION)
+    signal_breakdown.setdefault("backend_env", backend_env)
+    technical_details["logic_version"] = DETECTOR_LOGIC_VERSION
+    technical_details["backend_env"] = backend_env
+
+    payload = {
+        "verdict": detection["verdict"],
+        "synthetic_probability": detection["synthetic_probability"],
+        "manipulation_type": detection["manipulation_type"],
+        "manipulation_scope": detection["manipulation_type"],
+        "logic_version": DETECTOR_LOGIC_VERSION,
+        "backend_env": backend_env,
+        "technical_details": technical_details,
+        "signal_breakdown": signal_breakdown,
+        "forensic_summary": forensic_summary,
+        "simple_checks": detection.get("simple_checks", []),
+        "provenance": provenance,
+        "file_details": file_details,
+        "heatmap_image": heatmap_image,
+        "frequency_spectrum": frequency_spectrum,
+    }
+
+    if cache_obj is not None and cache_lock is not None and not using_hooks:
+        with cache_lock:
+            cache_obj[cache_key] = copy.deepcopy(payload)
+            cache_obj.move_to_end(cache_key)
+            if len(cache_obj) > MAX_CACHE_ENTRIES:
+                cache_obj.popitem(last=False)
+
+    return payload
 
 # Temperature scaling factors soften overconfident single-model logit spikes
 # observed on smoothed/bokeh/JPEG-compressed smartphone photos.
@@ -620,8 +810,8 @@ def build_simple_checks(
     else:
         whole_status = "Authentic"
         whole_summary = (
-            "Multi-detector consensus matches a natural photograph (isolated single-model variance did not reach consensus)."
-            if global_ai >= 55.0
+            "Whole-image checks look consistent with a natural photograph (mild borderline variance did not trigger consensus)."
+            if global_ai >= 40.0
             else "Multi-detector whole-image checks look consistent with a natural photograph."
         )
 
@@ -733,6 +923,7 @@ class DeepfakeDetector:
 
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="veriscan-fx")
         self._result_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._bytes_cache: OrderedDict[tuple[str, str, bool], dict[str, Any]] = OrderedDict()
         self._cache_lock = threading.Lock()
 
         cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -1105,14 +1296,14 @@ class DeepfakeDetector:
 
             if raiw_positive:
                 frame_score = max(res["fused"], 0.45 * raiw_prob + 0.55 * max_cons, 70.0)
-            elif second_cons >= 60.0 or unanimous_avg >= 70.0:
+            elif second_cons >= 68.0 or unanimous_avg >= 70.0:
                 frame_score = max(70.0, 0.60 * max_cons + 0.40 * second_cons)
-            elif second_cons >= 45.0:
-                frame_score = min(65.0, max(45.0, 45.0 + (second_cons - 45.0) * 0.8 + (max_cons - 45.0) * 0.16))
+            elif second_cons > 62.0:
+                frame_score = min(68.0, max(45.0, 45.0 + (second_cons - 62.0) * 1.5))
             else:
-                # Single-detector noisy disagreement: protect real frames (< 38%).
+                # Real frame protection: ignore isolated single-detector spike (< 35%).
                 low_two = (cons_scores[1] + cons_scores[2]) * 0.5
-                frame_score = min(37.5, low_two)
+                frame_score = min(34.5, low_two)
 
             results.append(
                 {
@@ -1129,6 +1320,22 @@ class DeepfakeDetector:
         """Calibrated multi-model scoring for individual video frames with raiw protection."""
         return self.score_frames_batched([rgb_pil], label_prefix=tag)[0]
 
+    def analyze_image_bytes(
+        self,
+        raw_bytes: bytes,
+        filename: str,
+        include_visuals: bool = True,
+        visual_fn: Callable[[np.ndarray, str], tuple[str, dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Execute unified deterministic analysis on raw image bytes."""
+        return analyze_image_bytes(
+            raw_bytes=raw_bytes,
+            filename=filename,
+            include_visuals=include_visuals,
+            detector=self,
+            visual_fn=visual_fn,
+        )
+
     def analyze_image_spatial(
         self,
         rgb_pil: Image.Image,
@@ -1141,8 +1348,7 @@ class DeepfakeDetector:
     ) -> dict[str, Any]:
         """Run 2-stage batched 4-detector spatial analysis with consensus gating and LRU cache."""
         using_monkeypatched_hooks = ("_infer_region" in self.__dict__) or ("_infer_raiw" in self.__dict__)
-        # Verdict computation must remain identical between web (fast_mode=False) and extension (fast_mode=True).
-        cache_key = sha256_hash if (sha256_hash and not using_monkeypatched_hooks) else None
+        cache_key = (DETECTOR_LOGIC_VERSION, sha256_hash) if (sha256_hash and not using_monkeypatched_hooks) else None
 
         if cache_key is not None:
             with self._cache_lock:
@@ -1632,22 +1838,47 @@ class DeepfakeDetector:
             and (face_df_specialist - background_synthetic_score) >= 20.0
         )
 
-        # Multi-model consensus scoring (missing EXIF alone never penalizes or inflates score)
+        # High-precision consensus scoring (missing EXIF alone never penalizes or inflates score)
         full_image_ai = round(global_res["p_ai"], 2)
         ai_vs_df_synthetic = round(global_res["p_vit_combined"], 2)
         vit_consensus = round(global_res["p_vit_recentered"], 2)
         consensus_sorted = sorted([full_image_ai, deepfake_siglip, vit_consensus], reverse=True)
         max_cons = consensus_sorted[0]
         second_cons = consensus_sorted[1]
-        unanimous_avg = round((full_image_ai + deepfake_siglip + vit_consensus) / 3.0, 2)
+        face_ai = round(effective_face_score, 2)
+        border_ai = round(max(background_synthetic_score, perimeter_ai_score), 2)
 
-        two_models_ge_60 = second_cons >= 60.0
-        multi_model_ai_likely = two_models_ge_60 or raiw_positive or (unanimous_avg >= 70.0)
-        borderline_needs_review = (not multi_model_ai_likely) and (second_cons >= 45.0)
+        two_detectors_ge_68 = second_cons >= 68.0
+        two_detectors_gt_62 = second_cons > 62.0
+        real_portrait_protection = (
+            (face_ai < 35.0)
+            and (border_ai < 45.0)
+            and (not raiw_positive)
+            and (not two_detectors_gt_62)
+        )
+
+        # Likely AI-Generated (>= 70%): >=2 detectors >= 68%, OR raiw positive, OR verified face_ai >= 72%
+        multi_model_ai_likely = (
+            two_detectors_ge_68
+            or raiw_positive
+            or (face_ai >= 72.0 and face_deepfake_confirmed)
+        )
+
+        # Suspicious / Needs Review (45%-68%): ONLY when face_ai >= 48%, OR border_ai >= 65% with real discontinuity,
+        # OR at least TWO independent whole-image detectors BOTH exceed 62%.
+        borderline_needs_review = (
+            (not multi_model_ai_likely)
+            and (not real_portrait_protection)
+            and (
+                (face_ai >= 48.0)
+                or (border_ai >= 65.0 and genuine_border_discontinuity and not bokeh_portrait_shield)
+                or two_detectors_gt_62
+            )
+        )
         single_detector_disagreement = (
             (not raiw_positive)
-            and (second_cons < 45.0)
-            and (deepfake_siglip < 35.0 or (full_image_ai < 35.0 and vit_consensus < 35.0))
+            and (not two_detectors_gt_62)
+            and (face_ai < 35.0 or deepfake_siglip < 35.0)
         )
 
         modern_diffusion_full = (
@@ -1721,7 +1952,8 @@ class DeepfakeDetector:
                 manipulation_type = "Borderline Multi-Signal AI Synthesis"
         elif (
             (pattern_outpaint or pattern_bg_replace or pattern_hybrid_partial or pattern_legacy_bg_seam or pattern_face_swap)
-            and not (two_models_ge_60 and not (pattern_bg_replace or pattern_outpaint))
+            and (not real_portrait_protection)
+            and not (two_detectors_ge_68 and not (pattern_bg_replace or pattern_outpaint))
         ):
             verdict = "Partially Manipulated / AI-Edited"
             if pattern_outpaint and effective_face_score < 45.0:
@@ -1759,24 +1991,29 @@ class DeepfakeDetector:
             synthetic_probability = round(min(98.5, max(70.0, weighted_flagged)), 2)
         elif borderline_needs_review:
             verdict = "Suspicious / Needs Review"
-            manipulation_type = "Borderline Multi-Detector Signal"
-            borderline_score = (
-                45.0
-                + min(12.0, max(0.0, (second_cons - 45.0) * 0.8))
-                + min(8.0, max(0.0, (max_cons - 45.0) * 0.16))
+            manipulation_type = (
+                "Facial Anomalies Detected"
+                if face_ai >= 48.0
+                else ("Outer Border Discontinuity" if border_ai >= 65.0 else "Borderline Multi-Detector Signal")
             )
-            synthetic_probability = round(min(65.0, max(45.0, borderline_score)), 2)
+            peak_trigger = max(
+                face_ai if face_ai >= 48.0 else 0.0,
+                border_ai if (border_ai >= 65.0 and genuine_border_discontinuity) else 0.0,
+                second_cons if two_detectors_gt_62 else 0.0,
+            )
+            borderline_score = 45.0 + min(23.0, max(0.0, (peak_trigger - 48.0) * 0.65))
+            synthetic_probability = round(min(68.0, max(45.0, borderline_score)), 2)
         else:
             verdict = "Authentic"
             manipulation_type = "None Detected"
             subj = effective_face_score if regions["face_detected"] else effective_global_score
-            if bokeh_portrait_shield or single_detector_disagreement:
+            if real_portrait_protection or bokeh_portrait_shield or single_detector_disagreement:
                 background_synthetic_score = round(min(background_synthetic_score, 34.0), 2)
                 low_two_mean = (consensus_sorted[1] + consensus_sorted[2]) * 0.5
                 natural_authentic = (
-                    0.45 * min(subj, 35.0)
-                    + 0.35 * low_two_mean
-                    + 0.20 * min(background_synthetic_score, 35.0)
+                    0.45 * min(subj, 32.0)
+                    + 0.35 * min(low_two_mean, 34.0)
+                    + 0.20 * min(background_synthetic_score, 32.0)
                 )
             else:
                 natural_authentic = (
@@ -1784,8 +2021,8 @@ class DeepfakeDetector:
                     + 0.35 * effective_global_score
                     + 0.25 * background_synthetic_score
                 )
-            # Keep single-detector noisy disagreement and real portraits strictly < 38%.
-            auth_cap = 37.5
+            # Keep protected real portraits strictly < 35%.
+            auth_cap = 34.5 if (real_portrait_protection or bokeh_portrait_shield) else 37.5
             synthetic_probability = round(min(auth_cap, natural_authentic), 2)
 
         forensic_summary = build_forensic_summary(
@@ -1891,11 +2128,33 @@ class DeepfakeDetector:
             "background_regions": bg_results,
         }
 
+        backend_env = _resolve_backend_env()
+        technical_details = {
+            "logic_version": DETECTOR_LOGIC_VERSION,
+            "backend_env": backend_env,
+            "full_image_ai": full_image_ai,
+            "deepfake_siglip": deepfake_siglip,
+            "ai_vs_df_synthetic": ai_vs_df_synthetic,
+            "raiw_score": raiw_prob,
+            "raiw_status": raiw_status,
+            "face_ai": face_ai,
+            "border_ai": border_ai,
+            "exif_status": exif_status,
+        }
+
         result_payload = {
             "verdict": verdict,
             "synthetic_probability": synthetic_probability,
             "manipulation_type": manipulation_type,
-            "signal_breakdown": signal_breakdown,
+            "logic_version": DETECTOR_LOGIC_VERSION,
+            "backend_env": backend_env,
+            "technical_details": technical_details,
+            "signal_breakdown": {
+                **signal_breakdown,
+                "logic_version": DETECTOR_LOGIC_VERSION,
+                "backend_env": backend_env,
+                "technical_details": technical_details,
+            },
             "forensic_summary": forensic_summary,
             "simple_checks": simple_checks,
         }

@@ -575,7 +575,14 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function sanitizeImageSrc(url) {
+    const raw = String(url || "").trim();
+    if (/^(https?:\/\/|data:image\/)/i.test(raw)) return raw;
+    return "";
   }
 
   function getTone(verdict) {
@@ -882,20 +889,23 @@
 
       console.log("[VeriScan] Rendering floating verdict card:", { verdict, prob, scanId: resolvedScanId });
 
-      const fullAiVal = safeNumber(sb.ai_detector_score, 0).toFixed(1);
-      const siglipVal = safeNumber(sb.siglip_score, 0).toFixed(1);
-      const vitVal = safeNumber(sb.vit_ai_score ?? sb.global_raw?.p_vit_combined, 0).toFixed(1);
-      const raiwVal = safeNumber(sb.raiw_source_score, 0).toFixed(1);
+      const td = result.technical_details && typeof result.technical_details === "object" ? result.technical_details : {};
+      const fullAiVal = safeNumber(td.full_image_ai ?? sb.ai_detector_score, 0).toFixed(1);
+      const siglipVal = safeNumber(td.deepfake_siglip ?? sb.siglip_score, 0).toFixed(1);
+      const vitVal = safeNumber(td.ai_vs_df_synthetic ?? sb.vit_ai_score ?? sb.global_raw?.p_vit_combined, 0).toFixed(1);
+      const raiwVal = safeNumber(td.raiw_score ?? sb.raiw_source_score, 0).toFixed(1);
       const raiwStatusText = String(
-        sb.raiw_status || (sb.raiw_detected ? "AI" : "Inconclusive / Unknown")
+        td.raiw_status || sb.raiw_status || (sb.raiw_detected ? "AI" : "Inconclusive / Unknown")
       );
       const exifStatusText = String(
-        sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped")
+        td.exif_status || sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped")
       );
+      const logicVersionText = String(result.logic_version || td.logic_version || sb.logic_version || "2.2.0");
+      const backendEnvText = String(result.backend_env || td.backend_env || sb.backend_env || "modal");
       const rawScores = sb.raw_model_scores && typeof sb.raw_model_scores === "object" ? sb.raw_model_scores : null;
       const filename = decodeFilename(fileDetails.filename || result.filename || "Scanned Web Image");
       const resolution = fileDetails.resolution || "";
-      const previewSrc = srcUrl || result.imageUrl || result.thumbnailUrl || "";
+      const previewSrc = sanitizeImageSrc(srcUrl || result.imageUrl || result.thumbnailUrl || "");
       const pctText = `${prob.toFixed(1)}%`;
 
       const checksHtml = simpleChecks
@@ -960,8 +970,8 @@
           <div class="vs-kv-row"><span class="vs-kv-key">AI-vs-DF-vs-Real</span><span class="vs-kv-val">${vitVal}%</span></div>
           <div class="vs-kv-row"><span class="vs-kv-key">RAIW Source</span><span class="vs-kv-val">${raiwVal}% (${escapeHtml(raiwStatusText)})</span></div>
           <div class="vs-kv-row"><span class="vs-kv-key">EXIF Status</span><span class="vs-kv-val">${escapeHtml(exifStatusText)}</span></div>
-          <div class="vs-kv-row"><span class="vs-kv-key">Face Region</span><span class="vs-kv-val">${safeNumber(sb.face_synthetic_score ?? result?.face_score, 0).toFixed(1)}%</span></div>
-          <div class="vs-kv-row"><span class="vs-kv-key">Background Region</span><span class="vs-kv-val">${safeNumber(sb.background_synthetic_score ?? result?.background_score, 0).toFixed(1)}%</span></div>
+          <div class="vs-kv-row"><span class="vs-kv-key">Face / Border AI</span><span class="vs-kv-val">${safeNumber(td.face_ai ?? sb.face_synthetic_score ?? result?.face_score, 0).toFixed(1)}% / ${safeNumber(td.border_ai ?? sb.background_synthetic_score ?? result?.background_score, 0).toFixed(1)}%</span></div>
+          <div class="vs-kv-row"><span class="vs-kv-key">Logic Version / Env</span><span class="vs-kv-val">v${escapeHtml(logicVersionText)} (${escapeHtml(backendEnvText)})</span></div>
           ${scanTime ? `<div class="vs-kv-row"><span class="vs-kv-key">Scan Time</span><span class="vs-kv-val">${escapeHtml(scanTime)}</span></div>` : ""}
           <div class="vs-callout">
             <div class="vs-callout-head ${tone.key === "crimson" ? "vs-text-crimson" : tone.key === "amber" ? "vs-text-amber" : "vs-text-muted"}">Where AI Was Detected</div>

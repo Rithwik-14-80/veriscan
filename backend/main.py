@@ -21,27 +21,33 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import numpy as np
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image
 from sqlalchemy.orm import Session
 
 from database import ScanRecord, User, get_db, init_db
 from forensics import (
     compute_frequency_spectrum,
     encode_rgb_jpeg_base64,
-    extract_file_details,
     extract_video_frames,
     generate_ela_heatmap_base64,
 )
 from routers.auth_routes import router as auth_router
 from routers.scan_routes import router as scan_router
 from services.auth import (
+    check_burst_ip_rate_limit,
     check_extension_ip_rate_limit,
     check_scan_rate_limit,
     get_current_user,
     init_firebase,
 )
-from services.detector import DeepfakeDetector
-from services.metadata import inspect_raw_provenance, scan_pil_exif_for_ai
+from services.detector import (
+    DeepfakeDetector,
+    ImageValidationError,
+    MAX_IMAGE_UPLOAD_BYTES,
+    analyze_image_bytes,
+)
+
+Image.MAX_IMAGE_PIXELS = 25_000_000
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,11 +55,30 @@ logging.basicConfig(
 )
 logger = logging.getLogger("veriscan.main")
 
+IS_PRODUCTION = (
+    os.getenv("ENV", "").strip().lower() == "production"
+    or bool(os.getenv("MODAL_IMAGE_ID") or os.getenv("MODAL_TASK_ID") or os.getenv("MODAL_ENVIRONMENT"))
+)
 MAX_VIDEO_BYTES = 25 * 1024 * 1024
-MAX_EXTENSION_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_EXTENSION_IMAGE_BYTES = MAX_IMAGE_UPLOAD_BYTES
 MAX_VIDEO_DURATION_SECONDS = 15.0
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm"}
 MAX_MEDIA_CACHE_ENTRIES = 64
+
+
+async def _read_upload_limited(file: UploadFile, max_bytes: int, limit_label: str) -> bytes:
+    """Stream upload in 1MB chunks and abort with HTTP 413 before exceeding max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail=limit_label)
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 _media_artifact_cache: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
 _media_cache_lock = threading.Lock()
@@ -88,20 +113,32 @@ async def lifespan(app: FastAPI):
 
 
 def _parse_allowed_origins() -> list[str]:
-    """Read comma-separated CORS origins from env, trimming whitespace and trailing slashes."""
-    raw = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173")
-    origins: list[str] = []
+    """Read CORS origins, locking production to verified HTTPS origins and Chrome extensions."""
+    origins: list[str] = ["https://veriscan-omega.vercel.app"]
+    raw = os.getenv("ALLOWED_ORIGINS", "" if IS_PRODUCTION else "http://localhost:5173")
     for item in raw.split(","):
         cleaned = item.strip().rstrip("/")
-        if cleaned and cleaned != "*":
+        if not cleaned or cleaned == "*":
+            continue
+        lowered = cleaned.lower()
+        if IS_PRODUCTION and ("localhost" in lowered or "127.0.0.1" in lowered):
+            continue
+        if cleaned not in origins:
             origins.append(cleaned)
-    return origins or ["http://localhost:5173"]
+    if not IS_PRODUCTION:
+        for local_origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
+            if local_origin not in origins:
+                origins.append(local_origin)
+    return origins
 
 
 app = FastAPI(
     title="Deepfake Image & Video Detection API",
-    version="4.0.0",
+    version="4.1.0",
     lifespan=lifespan,
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
 
 app.add_middleware(
@@ -151,68 +188,46 @@ def _video_verdict_from_score(score: float) -> tuple[str, str]:
 
 
 @app.post("/api/analyze-image")
+@app.post("/api/v1/analyze")
 async def analyze_image(
     request: Request,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Inspect raw bytes for C2PA/XMP BEFORE Pillow, run spatial detection, and store user scan."""
+    """Inspect raw bytes, run unified pipeline with visuals, and store authenticated user scan."""
+    check_burst_ip_rate_limit(request)
     check_scan_rate_limit(current_user.uid, request=request)
     started = time.perf_counter()
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
+    raw_bytes = await _read_upload_limited(
+        file,
+        MAX_IMAGE_UPLOAD_BYTES,
+        "Image exceeds the 10 MB maximum size limit.",
+    )
     filename = file.filename or "uploaded_image"
-    # 1. Inspect raw uploaded bytes BEFORE Pillow opens or decodes the image.
-    provenance = inspect_raw_provenance(raw_bytes=raw_bytes, filename=filename)
 
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            file_details = extract_file_details(
-                raw_bytes=raw_bytes,
-                filename=filename,
-                pil_image=img,
-            )
-            provenance = scan_pil_exif_for_ai(img, file_details["exif_info"], provenance)
-            oriented = ImageOps.exif_transpose(img)
-            rgb_pil = oriented.convert("RGB")
-    except UnidentifiedImageError as exc:
-        raise HTTPException(status_code=400, detail="Uploaded file is not a valid image.") from exc
-
-    image_rgb = np.asarray(rgb_pil, dtype=np.uint8)
-    sha256_hash = file_details["sha256_hash"]
-    media_future = _media_executor.submit(_build_web_media_artifacts, image_rgb, sha256_hash)
-
-    detector: DeepfakeDetector = app.state.detector
-    if isinstance(detector, DeepfakeDetector):
-        detection = detector.analyze_image_spatial(
-            rgb_pil=rgb_pil,
-            image_rgb=image_rgb,
-            provenance=provenance,
-            label=filename,
-            sha256_hash=sha256_hash,
-            fast_mode=False,
+        analysis = analyze_image_bytes(
+            raw_bytes=raw_bytes,
+            filename=filename,
+            include_visuals=True,
+            detector=app.state.detector,
+            visual_fn=_build_web_media_artifacts,
         )
-    else:
-        detection = detector.analyze_image_spatial(
-            rgb_pil=rgb_pil,
-            image_rgb=image_rgb,
-            provenance=provenance,
-            label=filename,
-        )
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-    heatmap_image, frequency_spectrum = media_future.result()
     processing_ms = round((time.perf_counter() - started) * 1000.0, 1)
+    file_details = analysis["file_details"]
+    sha256_hash = file_details["sha256_hash"]
 
     scan_record = ScanRecord(
         user_id=current_user.uid,
         filename=filename,
         media_type="image",
-        verdict=detection["verdict"],
-        synthetic_probability=detection["synthetic_probability"],
-        manipulation_type=detection["manipulation_type"],
+        verdict=analysis["verdict"],
+        synthetic_probability=analysis["synthetic_probability"],
+        manipulation_type=analysis["manipulation_type"],
         sha256=sha256_hash,
     )
     db.add(scan_record)
@@ -221,15 +236,19 @@ async def analyze_image(
 
     return {
         "scan_id": scan_record.id,
-        "verdict": detection["verdict"],
-        "synthetic_probability": detection["synthetic_probability"],
-        "manipulation_type": detection["manipulation_type"],
-        "signal_breakdown": detection["signal_breakdown"],
-        "forensic_summary": detection.get("forensic_summary"),
-        "simple_checks": detection.get("simple_checks", []),
-        "provenance": provenance,
-        "heatmap_image": heatmap_image,
-        "frequency_spectrum": frequency_spectrum,
+        "verdict": analysis["verdict"],
+        "synthetic_probability": analysis["synthetic_probability"],
+        "manipulation_type": analysis["manipulation_type"],
+        "manipulation_scope": analysis["manipulation_scope"],
+        "logic_version": analysis["logic_version"],
+        "backend_env": analysis["backend_env"],
+        "technical_details": analysis["technical_details"],
+        "signal_breakdown": analysis["signal_breakdown"],
+        "forensic_summary": analysis.get("forensic_summary"),
+        "simple_checks": analysis.get("simple_checks", []),
+        "provenance": analysis["provenance"],
+        "heatmap_image": analysis["heatmap_image"],
+        "frequency_spectrum": analysis["frequency_spectrum"],
         "file_details": file_details,
         "processing_ms": processing_ms,
     }
@@ -240,75 +259,49 @@ async def analyze_extension_image(
     request: Request,
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
-    """Public per-IP rate-limited fast-mode image analysis endpoint for the Chrome Extension."""
+    """Public rate-limited endpoint sharing the identical analyze_image_bytes pipeline (include_visuals=False)."""
+    check_burst_ip_rate_limit(request)
     check_extension_ip_rate_limit(request)
     started = time.perf_counter()
 
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded image is empty.")
-    if len(raw_bytes) > MAX_EXTENSION_IMAGE_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail="Image exceeds the 20 MB maximum size limit.",
-        )
-
+    raw_bytes = await _read_upload_limited(
+        file,
+        MAX_EXTENSION_IMAGE_BYTES,
+        "Image exceeds the 10 MB maximum size limit.",
+    )
     filename = file.filename or "web_image.jpg"
-    provenance = inspect_raw_provenance(raw_bytes=raw_bytes, filename=filename)
 
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            file_details = extract_file_details(
-                raw_bytes=raw_bytes,
-                filename=filename,
-                pil_image=img,
-            )
-            provenance = scan_pil_exif_for_ai(img, file_details["exif_info"], provenance)
-            oriented = ImageOps.exif_transpose(img)
-            rgb_pil = oriented.convert("RGB")
-    except UnidentifiedImageError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported or invalid image format. Please scan JPG, PNG, or WEBP images.",
-        ) from exc
-
-    image_rgb = np.asarray(rgb_pil, dtype=np.uint8)
-    detector: DeepfakeDetector = app.state.detector
-    if isinstance(detector, DeepfakeDetector):
-        detection = detector.analyze_image_spatial(
-            rgb_pil=rgb_pil,
-            image_rgb=image_rgb,
-            provenance=provenance,
-            label=f"ext:{filename}",
-            sha256_hash=file_details["sha256_hash"],
-            fast_mode=True,
+        analysis = analyze_image_bytes(
+            raw_bytes=raw_bytes,
+            filename=filename,
+            include_visuals=False,
+            detector=app.state.detector,
         )
-    else:
-        detection = detector.analyze_image_spatial(
-            rgb_pil=rgb_pil,
-            image_rgb=image_rgb,
-            provenance=provenance,
-            label=f"ext:{filename}",
-        )
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     processing_ms = round((time.perf_counter() - started) * 1000.0, 1)
-    forensic_summary = detection.get("forensic_summary") or {}
-    signal_breakdown = detection.get("signal_breakdown") or {}
+    forensic_summary = analysis.get("forensic_summary") or {}
+    signal_breakdown = analysis.get("signal_breakdown") or {}
 
     return {
-        "verdict": detection["verdict"],
-        "synthetic_probability": detection["synthetic_probability"],
-        "manipulation_scope": detection["manipulation_type"],
-        "manipulation_type": detection["manipulation_type"],
+        "verdict": analysis["verdict"],
+        "synthetic_probability": analysis["synthetic_probability"],
+        "manipulation_scope": analysis["manipulation_scope"],
+        "manipulation_type": analysis["manipulation_type"],
+        "logic_version": analysis["logic_version"],
+        "backend_env": analysis["backend_env"],
+        "technical_details": analysis["technical_details"],
         "forensic_summary": forensic_summary,
-        "simple_checks": detection.get("simple_checks", []),
+        "simple_checks": analysis.get("simple_checks", []),
         "zone_breakdown": forensic_summary.get("zone_breakdown", []),
         "face_score": signal_breakdown.get("face_synthetic_score", 0.0),
         "background_score": signal_breakdown.get("background_synthetic_score", 0.0),
         "processing_ms": processing_ms,
         "signal_breakdown": signal_breakdown,
-        "provenance": provenance,
-        "file_details": file_details,
+        "provenance": analysis["provenance"],
+        "file_details": analysis["file_details"],
     }
 
 

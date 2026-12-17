@@ -71,7 +71,7 @@ export function revokeBackendSession() {
 export function analyzeImage(file) {
   const formData = new FormData();
   formData.append("file", file);
-  return requestJson("/api/analyze-image", {
+  return requestJson("/api/v1/analyze", {
     method: "POST",
     body: formData,
   });

@@ -439,6 +439,13 @@ export default function VerdictCard({
                       </div>
                     )}
                     <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                      <span className="text-[var(--text-secondary)]">Logic Version / Env</span>
+                      <span className="font-mono text-[11px] text-[var(--text-primary)]">
+                        v{signalBreakdown.logic_version || signalBreakdown.technical_details?.logic_version || "2.2.0"} (
+                        {signalBreakdown.backend_env || signalBreakdown.technical_details?.backend_env || "local"})
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
                       <span className="text-[var(--text-secondary)]">EXIF Status</span>
                       <span className="font-mono text-[11px] text-[var(--text-primary)]">
                         {signalBreakdown.exif_status || (signalBreakdown.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped")}

@@ -20,7 +20,14 @@ function escapeHtml(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeImageSrc(url) {
+  const raw = String(url || "").trim();
+  if (/^(https?:\/\/|data:image\/)/i.test(raw)) return raw;
+  return "";
 }
 
 function safeNumber(val, fallback = 0) {
@@ -175,7 +182,10 @@ function renderLatestScan(record) {
   const sb = record.signal_breakdown || {};
   const fs = record.forensic_summary || {};
   const fd = record.file_details || {};
-  const thumb = record.thumbnailUrl || (record.sourceUrl && record.sourceUrl !== "local_upload" ? record.sourceUrl : "");
+  const thumb = sanitizeImageSrc(record.thumbnailUrl || (record.sourceUrl && record.sourceUrl !== "local_upload" ? record.sourceUrl : ""));
+  const td = record.technical_details && typeof record.technical_details === "object" ? record.technical_details : {};
+  const logicVersion = record.logic_version || td.logic_version || sb.logic_version || "2.2.0";
+  const backendEnv = record.backend_env || td.backend_env || sb.backend_env || "modal";
   const scanTime = formatScanSeconds(record.processing_ms);
   const metaParts = [fd.resolution || "", scanTime ? `Scanned in ${scanTime}` : ""].filter(Boolean);
   const checks =
@@ -235,12 +245,13 @@ function renderLatestScan(record) {
       </button>
       <div class="details-panel" id="popup-details-panel">
         <div class="kv-row"><span>Model Verdict</span><span class="kv-val">${escapeHtml(record.verdict)}</span></div>
-        <div class="kv-row"><span>Full-Image AI</span><span class="kv-val">${safeNumber(sb.ai_detector_score, 0).toFixed(1)}%${sb.raw_model_scores?.full_image_ai !== undefined ? ` (raw ${safeNumber(sb.raw_model_scores.full_image_ai, 0).toFixed(1)}%)` : ""}</span></div>
-        <div class="kv-row"><span>Deepfake SigLIP</span><span class="kv-val">${safeNumber(sb.siglip_score, 0).toFixed(1)}%${sb.raw_model_scores?.deepfake_siglip !== undefined ? ` (raw ${safeNumber(sb.raw_model_scores.deepfake_siglip, 0).toFixed(1)}%)` : ""}</span></div>
-        <div class="kv-row"><span>AI-vs-DF-vs-Real</span><span class="kv-val">${safeNumber(sb.vit_ai_score, 0).toFixed(1)}%</span></div>
-        <div class="kv-row"><span>RAIW Source</span><span class="kv-val">${safeNumber(sb.raiw_source_score, 0).toFixed(1)}% (${escapeHtml(sb.raiw_status || (sb.raiw_detected ? "AI" : "Inconclusive / Unknown"))})</span></div>
-        <div class="kv-row"><span>EXIF Status</span><span class="kv-val">${escapeHtml(sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped"))}</span></div>
-        <div class="kv-row"><span>Face / Background</span><span class="kv-val">${safeNumber(sb.face_synthetic_score ?? record.face_score, 0).toFixed(1)}% / ${safeNumber(sb.background_synthetic_score ?? record.background_score, 0).toFixed(1)}%</span></div>
+        <div class="kv-row"><span>Full-Image AI</span><span class="kv-val">${safeNumber(td.full_image_ai ?? sb.ai_detector_score, 0).toFixed(1)}%${sb.raw_model_scores?.full_image_ai !== undefined ? ` (raw ${safeNumber(sb.raw_model_scores.full_image_ai, 0).toFixed(1)}%)` : ""}</span></div>
+        <div class="kv-row"><span>Deepfake SigLIP</span><span class="kv-val">${safeNumber(td.deepfake_siglip ?? sb.siglip_score, 0).toFixed(1)}%${sb.raw_model_scores?.deepfake_siglip !== undefined ? ` (raw ${safeNumber(sb.raw_model_scores.deepfake_siglip, 0).toFixed(1)}%)` : ""}</span></div>
+        <div class="kv-row"><span>AI-vs-DF-vs-Real</span><span class="kv-val">${safeNumber(td.ai_vs_df_synthetic ?? sb.vit_ai_score, 0).toFixed(1)}%</span></div>
+        <div class="kv-row"><span>RAIW Source</span><span class="kv-val">${safeNumber(td.raiw_score ?? sb.raiw_source_score, 0).toFixed(1)}% (${escapeHtml(td.raiw_status || sb.raiw_status || (sb.raiw_detected ? "AI" : "Inconclusive / Unknown"))})</span></div>
+        <div class="kv-row"><span>EXIF Status</span><span class="kv-val">${escapeHtml(td.exif_status || sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped"))}</span></div>
+        <div class="kv-row"><span>Face / Border AI</span><span class="kv-val">${safeNumber(td.face_ai ?? sb.face_synthetic_score ?? record.face_score, 0).toFixed(1)}% / ${safeNumber(td.border_ai ?? sb.background_synthetic_score ?? record.background_score, 0).toFixed(1)}%</span></div>
+        <div class="kv-row"><span>Logic / Env</span><span class="kv-val">v${escapeHtml(logicVersion)} (${escapeHtml(backendEnv)})</span></div>
         ${fs.where_ai_included ? `<div class="hint" style="margin-top: 6px;"><strong style="color: var(--text-primary);">Where AI Detected:</strong> ${escapeHtml(fs.where_ai_included)}</div>` : ""}
         ${fs.where_authentic ? `<div class="hint" style="margin-top: 4px;"><strong style="color: var(--text-primary);">Where Authentic:</strong> ${escapeHtml(fs.where_authentic)}</div>` : ""}
       </div>
@@ -276,7 +287,7 @@ function renderHistory(items) {
     .map((item, idx) => {
       const tone = getToneClass(item.verdict);
       const prob = Math.min(100, Math.max(0, safeNumber(item.synthetic_probability ?? item.ai_probability, 0))).toFixed(1);
-      const thumb = item.thumbnailUrl || "";
+      const thumb = sanitizeImageSrc(item.thumbnailUrl || "");
       const isActive = activeScanId && item.id === activeScanId;
       return `
         <button type="button" class="history-item ${isActive ? "active" : ""}" data-history-idx="${idx}">

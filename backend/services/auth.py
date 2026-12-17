@@ -26,9 +26,12 @@ SCAN_RATE_LIMIT_MAX = 15
 SCAN_RATE_LIMIT_LOCAL_MAX = int(os.getenv("SCAN_RATE_LIMIT_LOCAL_MAX", "200"))
 EXTENSION_RATE_LIMIT_MAX = int(os.getenv("EXTENSION_RATE_LIMIT_MAX", "30"))
 EXTENSION_RATE_LIMIT_LOCAL_MAX = int(os.getenv("EXTENSION_RATE_LIMIT_LOCAL_MAX", "200"))
+BURST_IP_RATE_LIMIT_MAX = int(os.getenv("BURST_IP_RATE_LIMIT_MAX", "20"))
+BURST_IP_RATE_LIMIT_WINDOW_SECONDS = 60.0
 SCAN_RATE_LIMIT_WINDOW_SECONDS = 3600.0
 _user_scan_timestamps: dict[str, list[float]] = {}
 _ext_ip_timestamps: dict[str, list[float]] = {}
+_burst_ip_timestamps: dict[str, list[float]] = {}
 _scan_rate_lock = Lock()
 
 
@@ -138,6 +141,27 @@ def check_extension_ip_rate_limit(request: Request) -> None:
             )
         recent.append(now)
         _ext_ip_timestamps[client_ip] = recent
+
+
+def check_burst_ip_rate_limit(
+    request: Request,
+    max_requests: int = BURST_IP_RATE_LIMIT_MAX,
+    window_seconds: float = BURST_IP_RATE_LIMIT_WINDOW_SECONDS,
+) -> None:
+    """Enforce per-IP sliding-window burst limit (20 requests/minute) to prevent compute abuse."""
+    client_ip = _extract_client_ip(request)
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _scan_rate_lock:
+        recent = [ts for ts in _burst_ip_timestamps.get(client_ip, []) if ts > cutoff]
+        if len(recent) >= max_requests:
+            _burst_ip_timestamps[client_ip] = recent
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many scan requests from this IP. Please wait a minute and try again.",
+            )
+        recent.append(now)
+        _burst_ip_timestamps[client_ip] = recent
 
 
 def get_current_user(

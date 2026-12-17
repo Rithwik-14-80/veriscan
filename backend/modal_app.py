@@ -36,6 +36,7 @@ image = (
     .pip_install_from_requirements(str(REQUIREMENTS_PATH))
     .env(
         {
+            "ENV": "production",
             "HF_HOME": HF_CACHE_DIR,
             "HF_HUB_DISABLE_XET": "1",
             "OMP_NUM_THREADS": "4",

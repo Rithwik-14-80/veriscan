@@ -10,9 +10,8 @@
     "scripting"
   ],
   "host_permissions": [
-    "<all_urls>",
-    "https://rithwik-14-80--veriscan-backend-fastapi-app.us-east.modal.run/*",
-    "http://localhost:8001/*"
+    "https://*/*",
+    "https://rithwik-14-80--veriscan-backend-fastapi-app.us-east.modal.run/*"
   ],
   "background": {
     "service_worker": "background.js"
