@@ -7,7 +7,8 @@ import modal
 
 BACKEND_DIR = Path(__file__).resolve().parent
 REQUIREMENTS_PATH = BACKEND_DIR / "requirements.txt"
-HF_CACHE_DIR = "/root/.cache/huggingface"
+HF_CACHE_DIR = "/opt/veriscan-hf-cache"
+VOLUME_CACHE_DIR = "/root/.cache/huggingface"
 # Set VERISCAN_MODAL_GPU=T4 when deploying for ~1s float16 GPU inference.
 MODAL_GPU = os.getenv("VERISCAN_MODAL_GPU") or None
 
@@ -19,6 +20,22 @@ model_cache_volume = modal.Volume.from_name(
 )
 
 veriscan_secrets = modal.Secret.from_name("veriscan-secrets")
+
+PRELOAD_MODELS_SCRIPT = (
+    "import os; "
+    "os.environ['HF_HOME']='/opt/veriscan-hf-cache'; "
+    "os.environ['HF_HUB_DISABLE_XET']='1'; "
+    "from transformers import AutoImageProcessor, AutoModelForImageClassification; "
+    "from raiw_source_classify import SourceClassifier; "
+    "models = ["
+    "'Ateeqq/ai-vs-human-image-detector', "
+    "'prithivMLmods/AI-vs-Deepfake-vs-Real', "
+    "'prithivMLmods/deepfake-detector-model-v1'"
+    "]; "
+    "[ (AutoImageProcessor.from_pretrained(m), AutoModelForImageClassification.from_pretrained(m)) for m in models ]; "
+    "SourceClassifier.from_pretrained('wiltodelta/raiw-source-classify'); "
+    "print('Preloaded all VeriScan v3.0.0 models')"
+)
 
 base_image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -45,6 +62,7 @@ image = (
             "PYTHONUNBUFFERED": "1",
         }
     )
+    .run_commands(f'python -c "{PRELOAD_MODELS_SCRIPT}"')
     .add_local_dir(
         str(BACKEND_DIR),
         remote_path="/app",
@@ -71,7 +89,7 @@ image = (
 @app.function(
     image=image,
     secrets=[veriscan_secrets],
-    volumes={HF_CACHE_DIR: model_cache_volume},
+    volumes={VOLUME_CACHE_DIR: model_cache_volume},
     gpu=MODAL_GPU,
     memory=8192,
     cpu=2.0,

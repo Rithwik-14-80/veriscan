@@ -18,7 +18,7 @@ import forensics  # noqa: E402
 import main as backend_main  # noqa: E402
 from routers import user_routes  # noqa: E402
 from services import auth as auth_service  # noqa: E402
-from services.detector import DETECTOR_LOGIC_VERSION, DeepfakeDetector  # noqa: E402
+from services.detector import DETECTOR_LOGIC_VERSION, DeepfakeDetector, compute_verdict_score  # noqa: E402
 
 
 def _make_png_bytes(width: int = 320, height: int = 320, color: tuple[int, int, int] = (90, 120, 140)) -> bytes:
@@ -217,223 +217,179 @@ def test_upload_validation_rejects_bad_magic_and_large_files(monkeypatch):
             db.close()
 
 
-def _region_stub(p_ai: float, p_df: float, p_vit_combined: float, p_vit_deepfake: float) -> dict:
-    return {
-        "p_ai": p_ai,
-        "p_hum": round(100.0 - p_ai, 2),
-        "p_df": p_df,
-        "p_df_real": round(100.0 - p_df, 2),
-        "p_vit_deepfake": p_vit_deepfake,
-        "p_vit_combined": p_vit_combined,
-        "p_vit_recentered": p_vit_combined,
-        "raw_pos_probs": {
-            "ai_vs_human": p_ai,
-            "deepfake_v1": p_df,
-            "vit_combined": p_vit_combined,
-        },
-        "raw_label_probs": {
-            "ai_vs_human": {"ai": p_ai, "human": round(100.0 - p_ai, 2)},
-            "deepfake_v1": {"fake": p_df, "real": round(100.0 - p_df, 2)},
-            "vit_multi": {
-                "real": round(100.0 - p_vit_combined, 2),
-                "artificial": round(max(0.0, p_vit_combined - p_vit_deepfake), 2),
-                "deepfake": p_vit_deepfake,
-            },
-        },
-        "fused": round(max(p_ai, p_df, p_vit_combined) * 0.6, 2),
-        "weighted_raw": round((p_ai + p_df + p_vit_combined) / 3.0, 2),
-        "agree_count": int(p_ai >= 50) + int(p_df >= 50) + int(p_vit_combined >= 50),
-        "strong_agree_count": int(p_ai >= 65) + int(p_df >= 65) + int(p_vit_combined >= 65),
-        "agreement_status": "stubbed",
-        "laplacian_std": 55.0,
-    }
-
-
-def test_detector_v24_calibration_and_parity(monkeypatch):
-    assert DETECTOR_LOGIC_VERSION == "2.4.0"
+def test_detector_v30_ensemble_and_parity(monkeypatch):
+    assert DETECTOR_LOGIC_VERSION == "3.0.0"
     from collections import OrderedDict
     from concurrent.futures import ThreadPoolExecutor
     import threading
 
+    # 1. Exact v3.0.0 mathematical formula verification
+    score_auth, base_auth, verdict_auth, swap_auth = compute_verdict_score(
+        p_model_a=0.10,
+        p_model_b=0.20,
+        p_b_deepfake=0.05,
+        p_model_c_full=0.15,
+        p_model_c_face=None,
+        raiw_detected=False,
+        raiw_confidence=0.0,
+        has_oem_exif=False,
+    )
+    assert abs(base_auth - 0.14) < 1e-4
+    assert abs(score_auth - 0.14) < 1e-4
+    assert verdict_auth == "Likely Authentic"
+    assert swap_auth is False
+
+    score_rev, _, verdict_rev, _ = compute_verdict_score(
+        p_model_a=0.55,
+        p_model_b=0.45,
+        p_b_deepfake=0.10,
+        p_model_c_full=0.40,
+        p_model_c_face=None,
+        raiw_detected=False,
+        raiw_confidence=0.0,
+        has_oem_exif=False,
+    )
+    assert 0.40 <= score_rev < 0.65
+    assert verdict_rev == "Uncertain / Needs Review"
+
+    # Gentle OEM EXIF stabilizer reduces borderline score < 0.82 by 0.75
+    score_exif, _, _, _ = compute_verdict_score(
+        p_model_a=0.55,
+        p_model_b=0.45,
+        p_b_deepfake=0.10,
+        p_model_c_full=0.40,
+        p_model_c_face=None,
+        raiw_detected=False,
+        raiw_confidence=0.0,
+        has_oem_exif=True,
+    )
+    assert abs(score_exif - round(score_rev * 0.75, 4)) < 1e-4
+
+    # High-confidence RAIW bonus floors final score at 0.88
+    score_raiw, _, verdict_raiw, _ = compute_verdict_score(
+        p_model_a=0.30,
+        p_model_b=0.25,
+        p_b_deepfake=0.10,
+        p_model_c_full=0.20,
+        p_model_c_face=None,
+        raiw_detected=True,
+        raiw_confidence=0.90,
+        has_oem_exif=False,
+    )
+    assert score_raiw >= 0.88
+    assert verdict_raiw == "Likely AI-Generated"
+
+    # 2. Mirror selfie with small face (80x80) skips face crop completely -> Authentic
     detector = DeepfakeDetector.__new__(DeepfakeDetector)
     detector.device = "cpu"
     detector._executor = ThreadPoolExecutor(max_workers=2)
-    detector._result_cache = OrderedDict()
     detector._bytes_cache = OrderedDict()
     detector._cache_lock = threading.Lock()
 
-    # Scenario A: Mirror selfie with small distant face (80x80 inside 1000x1000) & flat background
     rgb_img = np.full((1000, 1000, 3), 180, dtype=np.uint8)
     pil_img = Image.fromarray(rgb_img)
 
     monkeypatch.setattr(
         detector,
-        "_detect_face_regions",
+        "_detect_closeup_face",
         lambda _pil, _np_img: {
             "face_detected": True,
-            "face_box": (460, 200, 540, 280),
+            "closeup_qualified": False,
             "face_box_px": [460, 200, 540, 280],
             "face_min_px": 80,
             "face_area_ratio": 0.0064,
-            "face_lap_sharpness": 55.0,
-            "is_small_or_distant_face": True,
-            "face_weight": 0.5,
-            "inner_face_roi_box": (456, 196, 544, 284),
-            "face_roi_box": (442, 182, 558, 298),
-            "inner_face_crop": pil_img,
-            "boundary_face_crop": pil_img,
-            "face_crop": pil_img,
-            "bg_crops": {"top_left": pil_img},
+            "face_crop": None,
         },
     )
     monkeypatch.setattr(
         detector,
         "_infer_raiw",
-        lambda _pil: {
-            "prob": 10.0,
-            "detected": False,
-            "label": "unknown",
-            "subfamily": None,
-            "confidence": 50.0,
-        },
+        lambda _pil: {"detected": False, "confidence": 0.0, "label": "unknown", "prob": 0.0},
     )
-    monkeypatch.setattr(
-        detector,
-        "_infer_regions_batched",
-        lambda items, chunk_size=8, include_vit=True: [
-            _region_stub(22.0, 24.0, 15.0, 7.0)
-            if ":global" in tag
-            else _region_stub(18.0, 96.0, 15.0, 7.0)
-            for tag, _p, _v in items
-        ],
-    )
-    monkeypatch.setattr(
-        detector,
-        "_infer_perimeter_zones_batched",
-        lambda _pil, tag="image": {
-            "center_subject": 20.0,
-            "top_border": 0.0,
-            "bottom_border": 0.0,
-            "left_border": 0.0,
-            "right_border": 0.0,
-        },
-    )
+
+    seen_face_crops = []
+
+    def fake_infer_mirror(_views, face_crop):
+        seen_face_crops.append(face_crop)
+        return {
+            "p_model_a": 0.18,
+            "p_model_b": 0.22,
+            "p_b_deepfake": 0.06,
+            "p_model_c_full": 0.25,
+            "p_model_c_face": None,
+        }
+
+    monkeypatch.setattr(detector, "_infer_models", fake_infer_mirror)
 
     res_mirror = detector.analyze_image_spatial(
         rgb_pil=pil_img,
         image_rgb=rgb_img,
-        provenance={"provenance_ai_detected": False, "oem_camera_exif": {"intact": False}},
+        provenance={"provenance_ai_detected": False, "oem_camera_exif": {"camera_fields_present": []}},
         label="mirror.jpg",
     )
-    assert res_mirror["verdict"] == "Authentic"
-    assert res_mirror["synthetic_probability"] < 36.0
-    assert res_mirror["technical_details"]["face_min_px"] == 80
-    assert res_mirror["technical_details"]["face_weight"] == 0.5
-    assert set(["top_border", "bottom_border", "left_border", "right_border"]).issubset(
-        set(res_mirror["technical_details"]["ignored_low_texture_strips"])
-    )
+    assert seen_face_crops == [None]
+    assert res_mirror["verdict"] == "Likely Authentic"
+    assert res_mirror["synthetic_probability"] < 40.0
+    assert res_mirror["technical_details"]["model_c_face_crop"] == "skipped (small/no close-up face)"
+    assert res_mirror["technical_details"]["logic_version"] == "3.0.0"
 
-    # Scenario B: High-res close-up deepfake (face_min_px=220, dual agreement)
+    # 3. Large close-up deepfake (>= 160px & >= 9% area) runs face crop & flags Likely AI-Generated
     monkeypatch.setattr(
         detector,
-        "_detect_face_regions",
+        "_detect_closeup_face",
         lambda _pil, _np_img: {
             "face_detected": True,
-            "face_box": (250, 150, 470, 370),
+            "closeup_qualified": True,
             "face_box_px": [250, 150, 470, 370],
             "face_min_px": 220,
             "face_area_ratio": 0.18,
-            "face_lap_sharpness": 160.0,
-            "is_small_or_distant_face": False,
-            "face_weight": 1.0,
-            "inner_face_roi_box": (239, 139, 481, 381),
-            "face_roi_box": (201, 101, 518, 418),
-            "inner_face_crop": pil_img,
-            "boundary_face_crop": pil_img,
             "face_crop": pil_img,
-            "bg_crops": {"top_left": pil_img},
         },
     )
     monkeypatch.setattr(
         detector,
-        "_infer_regions_batched",
-        lambda items, chunk_size=8, include_vit=True: [
-            _region_stub(28.0, 35.0, 22.0, 12.0)
-            if ":global" in tag
-            else _region_stub(30.0, 92.0, 82.0, 72.0)
-            for tag, _p, _v in items
-        ],
+        "_infer_models",
+        lambda _views, face_crop: {
+            "p_model_a": 0.28,
+            "p_model_b": 0.55,
+            "p_b_deepfake": 0.48,
+            "p_model_c_full": 0.35,
+            "p_model_c_face": 0.92 if face_crop is not None else None,
+        },
     )
     res_fake = detector.analyze_image_spatial(
         rgb_pil=pil_img,
         image_rgb=rgb_img,
-        provenance={"provenance_ai_detected": False, "oem_camera_exif": {"intact": False}},
+        provenance={"provenance_ai_detected": False, "oem_camera_exif": {"camera_fields_present": []}},
         label="closeup_fake.jpg",
     )
-    assert res_fake["synthetic_probability"] >= 72.0
-    assert "Manipulated" in res_fake["verdict"]
+    assert res_fake["verdict"] == "Likely AI-Generated"
+    assert res_fake["synthetic_probability"] >= 65.0
+    assert res_fake["technical_details"]["model_c_face_crop"] == 0.92
 
-    # Verify perimeter low-texture filtering directly on smooth wall image
-    smooth_forensics = forensics.compute_perimeter_forensics(rgb_img)
-    assert set(["top_border", "bottom_border", "left_border", "right_border"]).issubset(
-        set(smooth_forensics["ignored_low_texture_strips"])
-    )
-    assert smooth_forensics["outpaint_seam_score"] == 0.0
-
-    # Verify web vs extension parity via unified analyze_image_bytes helper
+    # 4. 100% Web vs Extension parity via analyze_image_bytes + (DETECTOR_LOGIC_VERSION, sha256, include_visuals)
     png_bytes = _make_png_bytes(320, 320, (120, 130, 140))
     from services.detector import analyze_image_bytes
 
-    class ParityStub:
-        def __init__(self):
-            self._bytes_cache = OrderedDict()
-            self._cache_lock = threading.Lock()
-
-        def analyze_image_spatial(self, rgb_pil, image_rgb, provenance, label="image"):
-            return {
-                "verdict": "Authentic",
-                "synthetic_probability": 18.4,
-                "manipulation_type": "None Detected",
-                "manipulation_scope": "None Detected",
-                "face_score": 16.0,
-                "background_score": 12.0,
-                "simple_checks": [],
-                "forensic_summary": {
-                    "headline": "Authentic",
-                    "where_ai_included": "None",
-                    "where_authentic": "Full frame",
-                },
-                "signal_breakdown": {"logic_version": DETECTOR_LOGIC_VERSION},
-                "technical_details": {
-                    "logic_version": DETECTOR_LOGIC_VERSION,
-                    "backend_env": "local",
-                    "face_min_px": 180,
-                    "face_area_ratio": 0.25,
-                    "face_weight": 1.0,
-                    "ignored_low_texture_strips": ["top"],
-                    "border_ela_delta": 1.25,
-                },
-            }
-
-    parity_stub = ParityStub()
     web_res = analyze_image_bytes(
         raw_bytes=png_bytes,
         filename="parity.png",
         include_visuals=True,
-        detector=parity_stub,
+        detector=detector,
     )
     ext_res = analyze_image_bytes(
         raw_bytes=png_bytes,
         filename="parity.png",
         include_visuals=False,
-        detector=parity_stub,
+        detector=detector,
     )
     assert web_res["verdict"] == ext_res["verdict"]
     assert web_res["synthetic_probability"] == ext_res["synthetic_probability"]
-    assert web_res["manipulation_type"] == ext_res["manipulation_type"]
-    assert web_res["logic_version"] == DETECTOR_LOGIC_VERSION
-    assert ext_res["logic_version"] == DETECTOR_LOGIC_VERSION
-    assert web_res["heatmap_image"] is not None
-    assert ext_res["heatmap_image"] is None
-    assert len(parity_stub._bytes_cache) == 2
+    assert web_res["manipulation_scope"] == ext_res["manipulation_scope"]
+    assert web_res["logic_version"] == "3.0.0"
+    assert ext_res["logic_version"] == "3.0.0"
+    assert web_res["ela_heatmap"] is not None
+    assert web_res["fft_plot"] is not None
+    assert ext_res["ela_heatmap"] is None
+    assert ext_res["fft_plot"] is None
     detector._executor.shutdown(wait=False)

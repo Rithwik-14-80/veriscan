@@ -181,12 +181,12 @@ def health_check() -> dict[str, Any]:
 
 
 def _video_verdict_from_score(score: float) -> tuple[str, str]:
-    """Map peak video frame score to calibrated 40/70 verdict and manipulation scope."""
-    if score >= 70.0:
-        return "Manipulated / Fully AI-Generated", "Temporal AI / Deepfake Video"
+    """Map peak video frame score to v3.0.0 40/65 verdict and manipulation scope."""
+    if score >= 65.0:
+        return "Likely AI-Generated", "Temporal AI / Deepfake Video"
     if score >= 40.0:
-        return "Partially Manipulated / AI-Edited", "Partial Temporal Manipulation"
-    return "Authentic", "None Detected"
+        return "Uncertain / Needs Review", "Borderline Temporal Signal"
+    return "Likely Authentic", "None Detected"
 
 
 @app.post("/api/analyze-image")
@@ -251,6 +251,8 @@ async def analyze_image(
         "provenance": analysis["provenance"],
         "heatmap_image": analysis["heatmap_image"],
         "frequency_spectrum": analysis["frequency_spectrum"],
+        "ela_heatmap": analysis.get("ela_heatmap", analysis["heatmap_image"]),
+        "fft_plot": analysis.get("fft_plot", analysis["frequency_spectrum"]),
         "file_details": file_details,
         "processing_ms": processing_ms,
     }
@@ -300,6 +302,8 @@ async def analyze_extension_image(
         "zone_breakdown": forensic_summary.get("zone_breakdown", []),
         "face_score": signal_breakdown.get("face_synthetic_score", 0.0),
         "background_score": signal_breakdown.get("background_synthetic_score", 0.0),
+        "ela_heatmap": None,
+        "fft_plot": None,
         "processing_ms": processing_ms,
         "signal_breakdown": signal_breakdown,
         "provenance": analysis["provenance"],
@@ -423,10 +427,10 @@ async def analyze_video(
         verdict = peak_spatial["verdict"]
         manipulation_type = peak_spatial["manipulation_type"]
         # Reconcile temporal peak frame score with spatial verdict when frame-level signal is strong.
-        if verdict == "Authentic" and highest_fake_score >= 70.0:
+        if verdict in ("Likely Authentic", "Authentic") and highest_fake_score >= 65.0:
             verdict, manipulation_type = _video_verdict_from_score(highest_fake_score)
             overall_prob = highest_fake_score
-        elif verdict == "Authentic":
+        elif verdict in ("Likely Authentic", "Authentic"):
             overall_prob = round(min(39.0, max(peak_spatial["synthetic_probability"], average_fake_score)), 2)
         else:
             overall_prob = round(max(peak_spatial["synthetic_probability"], highest_fake_score), 2)

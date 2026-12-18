@@ -13,11 +13,16 @@ import ReactiveButton from "./ReactiveButton.jsx";
 
 function getVerdictTheme(verdict, isVideo) {
   const lower = (verdict || "").toLowerCase();
-  if (lower.includes("partially") || lower.includes("suspicious")) {
+  if (
+    lower.includes("partially") ||
+    lower.includes("suspicious") ||
+    lower.includes("uncertain") ||
+    lower.includes("needs review")
+  ) {
     const isPartial = lower.includes("partially");
     return {
       tone: "amber",
-      friendlyTitle: isPartial ? "Partially AI-Edited" : "Suspicious / Needs Review",
+      friendlyTitle: isPartial ? "Partially AI-Edited" : "Uncertain / Needs Review",
       badgeText: isPartial ? "PARTIAL EDIT" : "NEEDS REVIEW",
       cardClass: "border-[#FBBF24]/40 bg-[#FBBF24]/14",
       iconWrapClass: "border border-[#FBBF24]/30 bg-[#FBBF24]/15 text-[#FBBF24]",
@@ -60,8 +65,8 @@ function getFriendlyExplanation(verdict, manipulationType, isVideo) {
   const lower = (verdict || "").toLowerCase();
   const scope = (manipulationType || "").toLowerCase();
 
-  if (lower.includes("suspicious")) {
-    return "Synthetic patterns were flagged by a primary detector with no verified camera metadata; manual review is recommended.";
+  if (lower.includes("suspicious") || lower.includes("uncertain") || lower.includes("needs review")) {
+    return "Whole-image neural detectors showed moderate or mixed synthetic signals; manual review is recommended.";
   }
 
   if (lower.includes("partially")) {
@@ -96,13 +101,13 @@ function getCheckPillProps(status) {
       cls: "border-[#F43F5E]/40 bg-[#F43F5E]/14 text-[#F43F5E]",
     };
   }
-  if (status === "Suspicious") {
+  if (status === "Suspicious" || status === "Needs Review") {
     return {
       text: "Needs Review",
       cls: "border-[#FBBF24]/40 bg-[#FBBF24]/14 text-[#FBBF24]",
     };
   }
-  if (status === "Unavailable") {
+  if (status === "Unavailable" || status === "No Camera Data") {
     return {
       text: "No Camera Data",
       cls: "border-[var(--border-active)] bg-[var(--bg-surface)] text-[var(--text-secondary)]",
@@ -280,19 +285,19 @@ export default function VerdictCard({
                 style={{ width: `${clampedProb}%` }}
               />
               <div
-                title="40% partial threshold"
+                title="40% review threshold"
                 className="absolute top-0 bottom-0 left-[40%] w-px bg-[var(--text-primary)]/25"
               />
               <div
-                title="70% fake threshold"
-                className="absolute top-0 bottom-0 left-[70%] w-px bg-[var(--text-primary)]/25"
+                title="65% AI threshold"
+                className="absolute top-0 bottom-0 left-[65%] w-px bg-[var(--text-primary)]/25"
               />
             </div>
 
             <div className="mt-2 flex justify-between font-mono text-[10px] text-[var(--text-muted)]">
               <span>0% Real</span>
-              <span>40% Partial</span>
-              <span>70% AI</span>
+              <span>40% Review</span>
+              <span>65% AI</span>
               <span>100%</span>
             </div>
 
@@ -441,10 +446,20 @@ export default function VerdictCard({
                     <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
                       <span className="text-[var(--text-secondary)]">Logic Version / Env</span>
                       <span className="font-mono text-[11px] text-[var(--text-primary)]">
-                        v{signalBreakdown.logic_version || signalBreakdown.technical_details?.logic_version || "2.4.0"} (
+                        v{signalBreakdown.logic_version || signalBreakdown.technical_details?.logic_version || "3.0.0"} (
                         {signalBreakdown.backend_env || signalBreakdown.technical_details?.backend_env || "local"})
                       </span>
                     </div>
+                    {signalBreakdown.technical_details?.model_c_face_crop !== undefined && (
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                        <span className="text-[var(--text-secondary)]">Model C (Close-Up Face)</span>
+                        <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                          {typeof signalBreakdown.technical_details.model_c_face_crop === "number"
+                            ? `${(Number(signalBreakdown.technical_details.model_c_face_crop) * 100).toFixed(1)}%`
+                            : String(signalBreakdown.technical_details.model_c_face_crop)}
+                        </span>
+                      </div>
+                    )}
                     {typeof (signalBreakdown.technical_details?.face_min_px ?? signalBreakdown.face_min_px) === "number" && (
                       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
                         <span className="text-[var(--text-secondary)]">Face Resolution / Weight</span>

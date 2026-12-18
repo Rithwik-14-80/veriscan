@@ -27,8 +27,11 @@ function formatExifSummary(exifInfo) {
 function getFriendlyVerdictLabel(verdict, isVideo) {
   const lower = (verdict || "").toLowerCase();
   if (lower.includes("partially")) return "Partially AI-Edited";
+  if (lower.includes("uncertain") || lower.includes("needs review") || lower.includes("suspicious")) {
+    return "Uncertain / Needs Review";
+  }
   if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) {
-    return "Likely AI-Generated / Deepfake";
+    return "Likely AI-Generated";
   }
   return isVideo ? "Likely Authentic Video" : "Likely Authentic Photo";
 }
@@ -98,7 +101,11 @@ function drawFittedImageBox(doc, imageData, x, y, boxW, boxH, caption) {
 function buildFindingsNarrative({ analysis, isVideo, highestRiskFrame, spectrumSummary }) {
   const verdict = analysis.verdict || "Unknown";
   const lower = verdict.toLowerCase();
-  const isPartial = lower.includes("partially");
+  const isPartial =
+    lower.includes("partially") ||
+    lower.includes("uncertain") ||
+    lower.includes("needs review") ||
+    lower.includes("suspicious");
   const isManipulated =
     !isPartial &&
     (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake"));
@@ -161,7 +168,11 @@ function buildFindingsNarrative({ analysis, isVideo, highestRiskFrame, spectrumS
 function buildInDepthMetricsRows({ analysis, breakdown, spectrumSummary }) {
   const verdict = analysis.verdict || "";
   const lower = verdict.toLowerCase();
-  const isPartial = lower.includes("partially");
+  const isPartial =
+    lower.includes("partially") ||
+    lower.includes("uncertain") ||
+    lower.includes("needs review") ||
+    lower.includes("suspicious");
   const isFullFake =
     !isPartial &&
     (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake"));
@@ -349,7 +360,11 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
 
   // Executive Verdict Banner (Page 1)
   const verdictLower = (analysis.verdict || "").toLowerCase();
-  const isPartial = verdictLower.includes("partially");
+  const isPartial =
+    verdictLower.includes("partially") ||
+    verdictLower.includes("uncertain") ||
+    verdictLower.includes("needs review") ||
+    verdictLower.includes("suspicious");
   const isManipulated =
     !isPartial &&
     (verdictLower.includes("manipulated") ||
@@ -451,9 +466,9 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
       const st = String(chk.status || "");
       if (st === "AI Detected" || st === "AI Tagged") {
         doc.setTextColor(190, 18, 60);
-      } else if (st === "Suspicious") {
+      } else if (st === "Suspicious" || st === "Needs Review") {
         doc.setTextColor(180, 83, 9);
-      } else if (st === "Unavailable") {
+      } else if (st === "Unavailable" || st === "No Camera Data") {
         doc.setTextColor(71, 85, 105);
       } else {
         doc.setTextColor(4, 120, 87);

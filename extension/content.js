@@ -590,8 +590,8 @@
     if (lower.includes("partially")) {
       return { key: "amber", badge: "PARTIAL EDIT", friendlyTitle: "Partially AI-Edited" };
     }
-    if (lower.includes("suspicious")) {
-      return { key: "amber", badge: "NEEDS REVIEW", friendlyTitle: "Suspicious / Needs Review" };
+    if (lower.includes("suspicious") || lower.includes("uncertain") || lower.includes("needs review")) {
+      return { key: "amber", badge: "NEEDS REVIEW", friendlyTitle: "Uncertain / Needs Review" };
     }
     if (
       lower.includes("manipulated") ||
@@ -619,6 +619,9 @@
       }
       return "Only part of this image shows signs of AI editing while other regions look authentic.";
     }
+    if (lower.includes("uncertain") || lower.includes("needs review") || lower.includes("suspicious")) {
+      return "Whole-image neural detectors showed moderate or mixed synthetic signals; manual review is recommended.";
+    }
     if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) {
       if (s.includes("face-swap")) {
         return "Strong signs of facial replacement or deepfake blending were found on the subject's face.";
@@ -632,10 +635,10 @@
     if (status === "AI Detected" || status === "AI Tagged") {
       return { text: "AI Detected", cls: "vs-pill-ai" };
     }
-    if (status === "Suspicious") {
+    if (status === "Suspicious" || status === "Needs Review") {
       return { text: "Needs Review", cls: "vs-pill-warn" };
     }
-    if (status === "Unavailable") {
+    if (status === "Unavailable" || status === "No Camera Data") {
       return { text: "No Camera Data", cls: "vs-pill-neutral" };
     }
     return { text: "Looks Real", cls: "vs-pill-real" };
@@ -900,7 +903,7 @@
       const exifStatusText = String(
         td.exif_status || sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped")
       );
-      const logicVersionText = String(result.logic_version || td.logic_version || sb.logic_version || "2.4.0");
+      const logicVersionText = String(result.logic_version || td.logic_version || sb.logic_version || "3.0.0");
       const backendEnvText = String(result.backend_env || td.backend_env || sb.backend_env || "modal");
       const rawScores = sb.raw_model_scores && typeof sb.raw_model_scores === "object" ? sb.raw_model_scores : null;
       const filename = decodeFilename(fileDetails.filename || result.filename || "Scanned Web Image");
@@ -971,9 +974,7 @@
           <div class="vs-kv-row"><span class="vs-kv-key">RAIW Source</span><span class="vs-kv-val">${raiwVal}% (${escapeHtml(raiwStatusText)})</span></div>
           <div class="vs-kv-row"><span class="vs-kv-key">EXIF Status</span><span class="vs-kv-val">${escapeHtml(exifStatusText)}</span></div>
           <div class="vs-kv-row"><span class="vs-kv-key">Face / Border AI</span><span class="vs-kv-val">${safeNumber(td.face_ai ?? sb.face_synthetic_score ?? result?.face_score, 0).toFixed(1)}% / ${safeNumber(td.border_ai ?? sb.background_synthetic_score ?? result?.background_score, 0).toFixed(1)}%</span></div>
-          ${typeof (td.face_min_px ?? sb.face_min_px) === "number" ? `<div class="vs-kv-row"><span class="vs-kv-key">Face Size / Weight</span><span class="vs-kv-val">${safeNumber(td.face_min_px ?? sb.face_min_px, 0)}px (wt ${safeNumber(td.face_weight, 1).toFixed(2)})</span></div>` : ""}
-          ${Array.isArray(td.ignored_low_texture_strips) && td.ignored_low_texture_strips.length > 0 ? `<div class="vs-kv-row"><span class="vs-kv-key">Ignored Smooth Strips</span><span class="vs-kv-val">${escapeHtml(td.ignored_low_texture_strips.join(", "))}</span></div>` : ""}
-          ${typeof td.border_ela_delta === "number" ? `<div class="vs-kv-row"><span class="vs-kv-key">Border ELA Delta</span><span class="vs-kv-val">${safeNumber(td.border_ela_delta, 0).toFixed(2)}</span></div>` : ""}
+          ${td.model_c_face_crop !== undefined ? `<div class="vs-kv-row"><span class="vs-kv-key">Close-Up Face (Model C)</span><span class="vs-kv-val">${typeof td.model_c_face_crop === "number" ? `${(safeNumber(td.model_c_face_crop, 0) * 100).toFixed(1)}%` : escapeHtml(String(td.model_c_face_crop))}</span></div>` : ""}
           <div class="vs-kv-row"><span class="vs-kv-key">Logic Version / Env</span><span class="vs-kv-val">v${escapeHtml(logicVersionText)} (${escapeHtml(backendEnvText)})</span></div>
           ${scanTime ? `<div class="vs-kv-row"><span class="vs-kv-key">Scan Time</span><span class="vs-kv-val">${escapeHtml(scanTime)}</span></div>` : ""}
           <div class="vs-callout">

@@ -53,11 +53,15 @@ def get_user_profile(
         db.query(
             func.count(ScanRecord.id).label("total_scans"),
             func.coalesce(
-                func.sum(case((ScanRecord.verdict == "Authentic", 1), else_=0)),
+                func.sum(
+                    case((ScanRecord.verdict.in_(("Authentic", "Likely Authentic")), 1), else_=0)
+                ),
                 0,
             ).label("authentic_count"),
             func.coalesce(
-                func.sum(case((ScanRecord.verdict != "Authentic", 1), else_=0)),
+                func.sum(
+                    case((~ScanRecord.verdict.in_(("Authentic", "Likely Authentic")), 1), else_=0)
+                ),
                 0,
             ).label("ai_count"),
             func.max(ScanRecord.created_at).label("last_scan_at"),

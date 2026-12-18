@@ -49,7 +49,7 @@ function getBadgeSpec(probability) {
     ? Math.min(100, Math.max(0, Number(probability)))
     : 0;
   const text = `${Math.round(pct)}%`;
-  if (pct >= 70) {
+  if (pct >= 65) {
     return { text, color: "#EF4444" };
   }
   if (pct >= 40) {
