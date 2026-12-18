@@ -27,10 +27,11 @@ def main(argv: list[str]) -> int:
         print(f"Error: file(s) not found: {', '.join(missing)}")
         return 1
 
-    print("Loading VeriScan v3.0.0 models...")
+    print(f"Loading VeriScan v3.3.0 models...")
     detector = DeepfakeDetector()
+    print(f"Active primary model: {detector.primary_model_id}")
 
-    header = f"{'Filename':<28} | {'Stage':<16} | {'p_a':>6} | {'p_b':>6} | {'Face':>7} | {'BG':>7} | {'Final %':>7} | {'Tier'}"
+    header = f"{'Filename':<26} | {'Stage':<18} | {'Prim':>6} | {'Sec':>6} | {'FaceV2':>6} | {'FaceV1':>6} | {'BG':>7} | {'Final %':>7} | {'Tier'}"
     print("\n" + header)
     print("-" * len(header))
 
@@ -42,21 +43,23 @@ def main(argv: list[str]) -> int:
                 include_visuals=False,
             )
         except ImageValidationError as exc:
-            print(f"{path.name:<28} | {'error':<16} | {'-':>6} | {'-':>6} | {'-':>7} | {'-':>7} | {'-':>7} | {exc.detail}")
+            print(f"{path.name:<26} | {'error':<18} | {'-':>6} | {'-':>6} | {'-':>6} | {'-':>6} | {'-':>7} | {'-':>7} | {exc.detail}")
             continue
 
         td = res.get("technical_details") or {}
-        name_col = path.name[:28]
-        stage_col = str(td.get("stage_exited") or "-")[:16]
-        face_col = _format_pct(td.get("face_score")) if isinstance(td.get("face_score"), (int, float)) else "skipped"
-        bg_col = _format_pct(td.get("bg_ai_score")) if isinstance(td.get("bg_ai_score"), (int, float)) else "skipped"
+        name_col = path.name[:26]
+        stage_col = str(td.get("stage_exited") or "-")[:18]
+        v2_col = _format_pct(td.get("p_face_v2")) if isinstance(td.get("p_face_v2"), (int, float)) else "skip"
+        v1_col = _format_pct(td.get("p_face_v1")) if isinstance(td.get("p_face_v1"), (int, float)) else "skip"
+        bg_col = _format_pct(td.get("bg_ai_score")) if isinstance(td.get("bg_ai_score"), (int, float)) else "skip"
         tier_col = str(res.get("verdict_tier") or "-")
         print(
-            f"{name_col:<28} | "
-            f"{stage_col:<16} | "
-            f"{_format_pct(td.get('p_a')):>6} | "
-            f"{_format_pct(td.get('p_b')):>6} | "
-            f"{face_col:>7} | "
+            f"{name_col:<26} | "
+            f"{stage_col:<18} | "
+            f"{_format_pct(td.get('p_primary')):>6} | "
+            f"{_format_pct(td.get('p_secondary')):>6} | "
+            f"{v2_col:>6} | "
+            f"{v1_col:>6} | "
             f"{bg_col:>7} | "
             f"{float(res['synthetic_probability']):6.2f}% | "
             f"{tier_col}"

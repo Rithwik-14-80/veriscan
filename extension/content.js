@@ -595,7 +595,7 @@
     if (lower.includes("suspicious") || lower.includes("uncertain") || lower.includes("needs review")) return "uncertain";
     if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) return "ai";
     if (typeof prob === "number" && Number.isFinite(prob)) {
-      if (prob >= 65) return "ai";
+      if (prob >= 58) return "ai";
       if (prob >= 42) return "uncertain";
     }
     return "authentic";
@@ -905,7 +905,7 @@
       const exifStatusText = String(
         td.exif_status || sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped")
       );
-      const logicVersionText = String(result.logic_version || td.logic_version || sb.logic_version || "3.2.0");
+      const logicVersionText = String(result.logic_version || td.logic_version || sb.logic_version || "3.3.0");
       const backendEnvText = String(result.backend_env || td.backend_env || sb.backend_env || "modal");
       const rawScores = sb.raw_model_scores && typeof sb.raw_model_scores === "object" ? sb.raw_model_scores : null;
       const filename = decodeFilename(fileDetails.filename || result.filename || "Scanned Web Image");
@@ -977,7 +977,8 @@
           <div class="vs-kv-row"><span class="vs-kv-key">EXIF Status</span><span class="vs-kv-val">${escapeHtml(exifStatusText)}</span></div>
           <div class="vs-kv-row"><span class="vs-kv-key">Face / Border AI</span><span class="vs-kv-val">${safeNumber(td.face_ai ?? sb.face_synthetic_score ?? result?.face_score, 0).toFixed(1)}% / ${safeNumber(td.border_ai ?? sb.background_synthetic_score ?? result?.background_score, 0).toFixed(1)}%</span></div>
           ${td.stage_exited ? `<div class="vs-kv-row"><span class="vs-kv-key">Stage Exited</span><span class="vs-kv-val">${escapeHtml(String(td.stage_exited))}</span></div>` : ""}
-          ${(td.p_c_face ?? td.model_c_face_crop) !== undefined ? `<div class="vs-kv-row"><span class="vs-kv-key">Close-Up Face (Model C)</span><span class="vs-kv-val">${typeof (td.p_c_face ?? td.model_c_face_crop) === "number" ? `${(safeNumber(td.p_c_face ?? td.model_c_face_crop, 0) * 100).toFixed(1)}%` : escapeHtml(String(td.p_c_face ?? td.model_c_face_crop))}</span></div>` : ""}
+          ${td.primary_model ? `<div class="vs-kv-row"><span class="vs-kv-key">Primary Model</span><span class="vs-kv-val">${escapeHtml(String(td.primary_model))}</span></div>` : ""}
+          ${(td.p_face_v2 ?? td.p_c_face ?? td.model_c_face_crop) !== undefined ? `<div class="vs-kv-row"><span class="vs-kv-key">Dual-Face (v2 / v1)</span><span class="vs-kv-val">${typeof td.p_face_v2 === "number" ? `${(safeNumber(td.p_face_v2, 0) * 100).toFixed(1)}% / ${(safeNumber(td.p_face_v1, 0) * 100).toFixed(1)}%` : escapeHtml(String(td.p_face_v2 ?? td.p_c_face ?? td.model_c_face_crop))}</span></div>` : ""}
           ${td.face_detector_used ? `<div class="vs-kv-row"><span class="vs-kv-key">Face Detector / Area</span><span class="vs-kv-val">${escapeHtml(String(td.face_detector_used))} (${(safeNumber(td.face_area_ratio, 0) * 100).toFixed(1)}%)</span></div>` : ""}
           ${typeof td.bg_ai_score === "number" ? `<div class="vs-kv-row"><span class="vs-kv-key">Stage 2 Textured BG AI</span><span class="vs-kv-val">${(safeNumber(td.bg_ai_score, 0) * 100).toFixed(1)}% (ELA ${safeNumber(td.bg_ela_delta, 0).toFixed(2)})</span></div>` : ""}
           <div class="vs-kv-row"><span class="vs-kv-key">Logic Version / Env</span><span class="vs-kv-val">v${escapeHtml(logicVersionText)} (${escapeHtml(backendEnvText)})</span></div>

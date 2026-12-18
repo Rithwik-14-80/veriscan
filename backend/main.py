@@ -181,8 +181,8 @@ def health_check() -> dict[str, Any]:
 
 
 def _video_verdict_from_score(score: float) -> tuple[str, str, str]:
-    """Map peak video frame score to v3.2.0 42/65 verdict, tier, and manipulation scope."""
-    if score >= 65.0:
+    """Map peak video frame score to v3.3.0 42/58 verdict, tier, and manipulation scope."""
+    if score >= 58.0:
         return "Likely AI-Generated", "ai", "Temporal AI / Deepfake Video"
     if score >= 42.0:
         return "Uncertain / Needs Review", "uncertain", "None Confirmed"
@@ -430,7 +430,7 @@ async def analyze_video(
         verdict_tier = peak_spatial.get("verdict_tier", "authentic")
         manipulation_type = peak_spatial["manipulation_type"]
         # Reconcile temporal peak frame score with spatial verdict when frame-level signal is strong.
-        if verdict in ("Likely Authentic", "Authentic") and highest_fake_score >= 65.0:
+        if verdict in ("Likely Authentic", "Authentic") and highest_fake_score >= 58.0:
             verdict, verdict_tier, manipulation_type = _video_verdict_from_score(highest_fake_score)
             overall_prob = highest_fake_score
         elif verdict in ("Likely Authentic", "Authentic"):

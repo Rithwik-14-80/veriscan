@@ -50,7 +50,7 @@ function getBadgeSpec(probability, verdictTier) {
     : 0;
   const text = `${Math.round(pct)}%`;
   const tier = String(verdictTier || "").trim().toLowerCase();
-  if (tier === "ai" || (!tier && pct >= 65)) {
+  if (tier === "ai" || (!tier && pct >= 58)) {
     return { text, color: "#EF4444" };
   }
   if (tier === "partial" || tier === "uncertain" || (!tier && pct >= 42)) {

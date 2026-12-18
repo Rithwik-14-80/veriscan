@@ -22,15 +22,21 @@ model_cache_volume = modal.Volume.from_name(
 veriscan_secrets = modal.Secret.from_name("veriscan-secrets")
 
 PRELOAD_MODELS_SCRIPT = (
-    "import os, urllib.request; "
+    "import os, sys, urllib.request; "
     "os.makedirs('/opt/veriscan-hf-cache', exist_ok=True); "
     "os.environ['HF_HOME']='/opt/veriscan-hf-cache'; "
     "os.environ['HF_HUB_DISABLE_XET']='1'; "
+    "from huggingface_hub import snapshot_download; "
     "from transformers import AutoImageProcessor, AutoModelForImageClassification; "
     "from raiw_source_classify import SourceClassifier; "
+    "smaug_dir = snapshot_download('abacusai/Smaug-AI-Image-Detector'); "
+    "sys.path.insert(0, smaug_dir); "
+    "from smaug_image_detect import SmaugImageDetect; "
+    "SmaugImageDetect.from_pretrained('abacusai/Smaug-AI-Image-Detector'); "
     "models = ["
     "'Ateeqq/ai-vs-human-image-detector', "
     "'prithivMLmods/AI-vs-Deepfake-vs-Real', "
+    "'prithivMLmods/Deep-Fake-Detector-v2-Model', "
     "'prithivMLmods/deepfake-detector-model-v1'"
     "]; "
     "[ (AutoImageProcessor.from_pretrained(m), AutoModelForImageClassification.from_pretrained(m)) for m in models ]; "
@@ -39,7 +45,7 @@ PRELOAD_MODELS_SCRIPT = (
     "'https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx', "
     "'/opt/veriscan-hf-cache/face_detection_yunet_2023mar.onnx'"
     "); "
-    "print('Preloaded all VeriScan v3.2.0 models + YuNet face detector')"
+    "print('Preloaded VeriScan v3.3.0 Smaug + Dual-Face + YuNet models')"
 )
 
 base_image = (

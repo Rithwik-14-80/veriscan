@@ -53,7 +53,7 @@ function resolveVerdictTier(verdictTier, verdict, prob) {
   if (lower.includes("suspicious") || lower.includes("uncertain") || lower.includes("needs review")) return "uncertain";
   if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) return "ai";
   if (typeof prob === "number" && Number.isFinite(prob)) {
-    if (prob >= 65) return "ai";
+    if (prob >= 58) return "ai";
     if (prob >= 42) return "uncertain";
   }
   return "authentic";
@@ -137,7 +137,7 @@ function buildFallbackChecks(record) {
 }
 
 function renderModeUI() {
-  if (modeUrlLabel) modeUrlLabel.textContent = "Modal Cloud · v3.2.0";
+  if (modeUrlLabel) modeUrlLabel.textContent = "Modal Cloud · v3.3.0";
 }
 
 function checkHealth() {
@@ -184,7 +184,7 @@ function renderLatestScan(record) {
   const fd = record.file_details || {};
   const thumb = sanitizeImageSrc(record.thumbnailUrl || (record.sourceUrl && record.sourceUrl !== "local_upload" ? record.sourceUrl : ""));
   const td = record.technical_details && typeof record.technical_details === "object" ? record.technical_details : {};
-  const logicVersion = record.logic_version || td.logic_version || sb.logic_version || "3.2.0";
+  const logicVersion = record.logic_version || td.logic_version || sb.logic_version || "3.3.0";
   const backendEnv = record.backend_env || td.backend_env || sb.backend_env || "modal";
   const scanTime = formatScanSeconds(record.processing_ms);
   const metaParts = [fd.resolution || "", scanTime ? `Scanned in ${scanTime}` : ""].filter(Boolean);
@@ -252,7 +252,8 @@ function renderLatestScan(record) {
         <div class="kv-row"><span>EXIF Status</span><span class="kv-val">${escapeHtml(td.exif_status || sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped"))}</span></div>
         <div class="kv-row"><span>Face / Border AI</span><span class="kv-val">${safeNumber(td.face_ai ?? sb.face_synthetic_score ?? record.face_score, 0).toFixed(1)}% / ${safeNumber(td.border_ai ?? sb.background_synthetic_score ?? record.background_score, 0).toFixed(1)}%</span></div>
         ${td.stage_exited ? `<div class="kv-row"><span>Stage Exited</span><span class="kv-val">${escapeHtml(String(td.stage_exited))}</span></div>` : ""}
-        ${(td.p_c_face ?? td.model_c_face_crop) !== undefined ? `<div class="kv-row"><span>Close-Up Face (Model C)</span><span class="kv-val">${typeof (td.p_c_face ?? td.model_c_face_crop) === "number" ? `${(safeNumber(td.p_c_face ?? td.model_c_face_crop, 0) * 100).toFixed(1)}%` : escapeHtml(String(td.p_c_face ?? td.model_c_face_crop))}</span></div>` : ""}
+        ${td.primary_model ? `<div class="kv-row"><span>Primary Model</span><span class="kv-val">${escapeHtml(String(td.primary_model))}</span></div>` : ""}
+        ${(td.p_face_v2 ?? td.p_c_face ?? td.model_c_face_crop) !== undefined ? `<div class="kv-row"><span>Dual-Face (v2 / v1)</span><span class="kv-val">${typeof td.p_face_v2 === "number" ? `${(safeNumber(td.p_face_v2, 0) * 100).toFixed(1)}% / ${(safeNumber(td.p_face_v1, 0) * 100).toFixed(1)}%` : escapeHtml(String(td.p_face_v2 ?? td.p_c_face ?? td.model_c_face_crop))}</span></div>` : ""}
         ${td.face_detector_used ? `<div class="kv-row"><span>Face Detector / Area</span><span class="kv-val">${escapeHtml(String(td.face_detector_used))} (${(safeNumber(td.face_area_ratio, 0) * 100).toFixed(1)}%)</span></div>` : ""}
         ${typeof td.bg_ai_score === "number" ? `<div class="kv-row"><span>Stage 2 Textured BG AI</span><span class="kv-val">${(safeNumber(td.bg_ai_score, 0) * 100).toFixed(1)}% (ELA ${safeNumber(td.bg_ela_delta, 0).toFixed(2)})</span></div>` : ""}
         <div class="kv-row"><span>Logic / Env</span><span class="kv-val">v${escapeHtml(logicVersion)} (${escapeHtml(backendEnv)})</span></div>

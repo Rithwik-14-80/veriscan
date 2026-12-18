@@ -25,7 +25,7 @@ function resolveVerdictTier(verdictTier, verdict, syntheticProbability) {
     return "ai";
   }
   if (typeof syntheticProbability === "number" && !Number.isNaN(syntheticProbability)) {
-    if (syntheticProbability >= 65) return "ai";
+    if (syntheticProbability >= 58) return "ai";
     if (syntheticProbability >= 42) return "uncertain";
   }
   return "authentic";
@@ -315,15 +315,15 @@ export default function VerdictCard({
                 className="absolute top-0 bottom-0 left-[42%] w-px bg-[var(--text-primary)]/25"
               />
               <div
-                title="65% AI threshold"
-                className="absolute top-0 bottom-0 left-[65%] w-px bg-[var(--text-primary)]/25"
+                title="58% AI threshold"
+                className="absolute top-0 bottom-0 left-[58%] w-px bg-[var(--text-primary)]/25"
               />
             </div>
 
             <div className="mt-2 flex justify-between font-mono text-[10px] text-[var(--text-muted)]">
               <span>0% Real</span>
               <span>42% Review</span>
-              <span>65% AI</span>
+              <span>58% AI</span>
               <span>100%</span>
             </div>
 
@@ -472,10 +472,18 @@ export default function VerdictCard({
                     <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
                       <span className="text-[var(--text-secondary)]">Logic Version / Env</span>
                       <span className="font-mono text-[11px] text-[var(--text-primary)]">
-                        v{signalBreakdown.logic_version || signalBreakdown.technical_details?.logic_version || "3.2.0"} (
+                        v{signalBreakdown.logic_version || signalBreakdown.technical_details?.logic_version || "3.3.0"} (
                         {signalBreakdown.backend_env || signalBreakdown.technical_details?.backend_env || "local"})
                       </span>
                     </div>
+                    {signalBreakdown.technical_details?.primary_model && (
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                        <span className="text-[var(--text-secondary)]">Primary Detector</span>
+                        <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                          {signalBreakdown.technical_details.primary_model}
+                        </span>
+                      </div>
+                    )}
                     {signalBreakdown.technical_details?.stage_exited && (
                       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
                         <span className="text-[var(--text-secondary)]">Waterfall Stage Exited</span>
@@ -484,13 +492,13 @@ export default function VerdictCard({
                         </span>
                       </div>
                     )}
-                    {(signalBreakdown.technical_details?.p_c_face ?? signalBreakdown.technical_details?.model_c_face_crop) !== undefined && (
+                    {(signalBreakdown.technical_details?.p_face_v2 ?? signalBreakdown.technical_details?.p_c_face ?? signalBreakdown.technical_details?.model_c_face_crop) !== undefined && (
                       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
-                        <span className="text-[var(--text-secondary)]">Close-Up Face (Model C)</span>
+                        <span className="text-[var(--text-secondary)]">Dual-Face Specialist (v2 / v1)</span>
                         <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
-                          {typeof (signalBreakdown.technical_details.p_c_face ?? signalBreakdown.technical_details.model_c_face_crop) === "number"
-                            ? `${(Number(signalBreakdown.technical_details.p_c_face ?? signalBreakdown.technical_details.model_c_face_crop) * 100).toFixed(1)}%`
-                            : String(signalBreakdown.technical_details.p_c_face ?? signalBreakdown.technical_details.model_c_face_crop)}
+                          {typeof signalBreakdown.technical_details.p_face_v2 === "number"
+                            ? `${(Number(signalBreakdown.technical_details.p_face_v2) * 100).toFixed(1)}% / ${(Number(signalBreakdown.technical_details.p_face_v1 ?? 0) * 100).toFixed(1)}%`
+                            : String(signalBreakdown.technical_details.p_face_v2 ?? signalBreakdown.technical_details.p_c_face ?? signalBreakdown.technical_details.model_c_face_crop)}
                         </span>
                       </div>
                     )}

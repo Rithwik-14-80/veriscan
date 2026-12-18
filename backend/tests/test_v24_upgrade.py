@@ -224,70 +224,78 @@ def test_upload_validation_rejects_bad_magic_and_large_files(monkeypatch):
             db.close()
 
 
-def test_detector_v32_waterfall_and_parity(monkeypatch):
-    assert DETECTOR_LOGIC_VERSION == "3.2.0"
+def test_detector_v33_smaug_and_dual_face(monkeypatch):
+    assert DETECTOR_LOGIC_VERSION == "3.3.0"
     from collections import OrderedDict
     from concurrent.futures import ThreadPoolExecutor
     import threading
 
-    # 1. Stage 1 disagreement damping + EXIF + RAIW + Hard Exit math
-    # Real mirror selfie: Model A spikes to 0.92, Model B stays 0.12, p_c_full=0.20 -> damped below 0.42
-    s1_mirror_spike = compute_stage1_scores(
-        p_a=0.92,
-        p_b=0.12,
-        p_c_full=0.20,
-        p_c_face=None,
-        p_b_face=None,
+    # 1a. Smaug Primary (0.75 / 0.25 + max boost >= 0.68)
+    s1_smaug = compute_stage1_scores(
+        p_primary=0.72,
+        p_secondary=0.10,
+        primary_is_smaug=True,
+        p_face_v2=None,
+        p_face_v1=None,
+        face_min_px=0,
+        face_area_ratio=0.0,
         raiw_detected=False,
         raiw_confidence=0.0,
         has_oem_exif=False,
     )
-    assert s1_mirror_spike["whole_score"] == 0.36
-    assert s1_mirror_spike["stage1_score"] == 0.36
+    assert s1_smaug["whole_score"] == 0.72
+    assert s1_smaug["stage1_score"] == 0.72
 
-    # Gentle OEM EXIF stabilizer (* 0.78 when < 0.80)
+    # 1b. Clear Face-Swap Boost (movie crop >= 85px, max >= 0.72, min >= 0.38)
+    s1_swap = compute_stage1_scores(
+        p_primary=0.20,
+        p_secondary=0.25,
+        primary_is_smaug=True,
+        p_face_v2=0.82,
+        p_face_v1=0.42,
+        face_min_px=110,
+        face_area_ratio=0.08,
+        raiw_detected=False,
+        raiw_confidence=0.0,
+        has_oem_exif=False,
+    )
+    assert s1_swap["face_score"] == 0.82
+    assert s1_swap["stage1_score"] == 0.82
+
+    # 1c. Distant Mirror-Selfie Guard (< 95px & < 3% area, only 1 face model high -> capped 0.48)
+    s1_mirror = compute_stage1_scores(
+        p_primary=0.12,
+        p_secondary=0.18,
+        primary_is_smaug=True,
+        p_face_v2=0.92,
+        p_face_v1=0.20,
+        face_min_px=80,
+        face_area_ratio=0.015,
+        raiw_detected=False,
+        raiw_confidence=0.0,
+        has_oem_exif=False,
+    )
+    assert s1_mirror["face_score"] == 0.48
+
+    # 1d. Gentle OEM EXIF stabilizer (* 0.80 when < 0.78)
     s1_exif = compute_stage1_scores(
-        p_a=0.55,
-        p_b=0.50,
-        p_c_full=0.20,
-        p_c_face=None,
-        p_b_face=None,
+        p_primary=0.50,
+        p_secondary=0.50,
+        primary_is_smaug=True,
+        p_face_v2=None,
+        p_face_v1=None,
+        face_min_px=0,
+        face_area_ratio=0.0,
         raiw_detected=False,
         raiw_confidence=0.0,
         has_oem_exif=True,
     )
-    assert abs(s1_exif["stage1_score"] - round(0.525 * 0.78, 4)) < 1e-4
-
-    # High-confidence RAIW bonus (>= 0.85 -> floor 0.88)
-    s1_raiw = compute_stage1_scores(
-        p_a=0.20,
-        p_b=0.20,
-        p_c_full=0.20,
-        p_c_face=None,
-        p_b_face=None,
-        raiw_detected=True,
-        raiw_confidence=0.91,
-        has_oem_exif=False,
-    )
-    assert s1_raiw["stage1_score"] >= 0.88
-
-    # StyleGAN / deepfake face specialist >= 0.80 wins via face_score = max(face_score, p_c_face)
-    s1_stylegan = compute_stage1_scores(
-        p_a=0.25,
-        p_b=0.30,
-        p_c_full=0.35,
-        p_c_face=0.86,
-        p_b_face=0.45,
-        raiw_detected=False,
-        raiw_confidence=0.0,
-        has_oem_exif=False,
-    )
-    assert s1_stylegan["face_score"] == 0.86
-    assert s1_stylegan["stage1_score"] == 0.86
+    assert abs(s1_exif["stage1_score"] - 0.40) < 1e-4
 
     # 2. Waterfall execution via analyze_image_spatial
     detector = DeepfakeDetector.__new__(DeepfakeDetector)
     detector.device = "cpu"
+    detector.primary_model_id = "abacusai/Smaug-AI-Image-Detector"
     detector._executor = ThreadPoolExecutor(max_workers=2)
     detector._bytes_cache = OrderedDict()
     detector._cache_lock = threading.Lock()
@@ -299,7 +307,7 @@ def test_detector_v32_waterfall_and_parity(monkeypatch):
 
     def track_stage2_bg(crops):
         stage2_calls.append(len(crops))
-        return 0.90
+        return 0.76
 
     monkeypatch.setattr(detector, "_infer_stage2_bg", track_stage2_bg)
     monkeypatch.setattr(
@@ -308,14 +316,14 @@ def test_detector_v32_waterfall_and_parity(monkeypatch):
         lambda _pil: {"detected": False, "confidence": 0.0, "label": "unknown", "prob": 0.0},
     )
 
-    # Case A: Stage 1 >= 0.65 (close-up deepfake) -> HARD EXIT, NEVER calls Stage 2 or outputs partial
+    # Case A: Stage 1 >= 0.58 (face swap) -> HARD EXIT, never runs Stage 2
     monkeypatch.setattr(
         detector,
         "_detect_closeup_face",
         lambda _pil, _arr: {
             "face_detected": True,
             "closeup_qualified": True,
-            "face_detector_used": "yunet",
+            "face_detector_used": "mtcnn",
             "face_box_px": [250, 150, 470, 370],
             "face_min_px": 220,
             "face_area_ratio": 0.18,
@@ -325,12 +333,12 @@ def test_detector_v32_waterfall_and_parity(monkeypatch):
     monkeypatch.setattr(
         detector,
         "_infer_stage1_models",
-        lambda _views, face_crop: {
-            "p_a": 0.30,
-            "p_b": 0.35,
-            "p_c_full": 0.40,
-            "p_c_face": 0.91 if face_crop is not None else None,
-            "p_b_face": 0.60 if face_crop is not None else None,
+        lambda _rgb, _views, face_crop: {
+            "primary_is_smaug": True,
+            "p_primary": 0.25,
+            "p_secondary": 0.30,
+            "p_face_v2": 0.88 if face_crop is not None else None,
+            "p_face_v1": 0.45 if face_crop is not None else None,
         },
     )
     res_stage1_ai = detector.analyze_image_spatial(
@@ -339,78 +347,77 @@ def test_detector_v32_waterfall_and_parity(monkeypatch):
         provenance={"provenance_ai_detected": False, "oem_camera_exif": {"camera_fields_present": []}},
         label="gan_face.jpg",
     )
-    assert stage2_calls == [], "Stage 2 MUST NOT run when Stage 1 >= 0.65"
+    assert stage2_calls == []
     assert res_stage1_ai["verdict_tier"] == "ai"
     assert res_stage1_ai["verdict"] == "Likely AI-Generated"
     assert res_stage1_ai["technical_details"]["stage_exited"] == "stage1_ai"
-    assert res_stage1_ai["technical_details"]["face_detector_used"] == "yunet"
     assert res_stage1_ai["manipulation_scope"] == "Facial Deepfake / Face-Swap"
 
-    # Case B: Small distant mirror selfie on smooth wall (<5% area) -> skips close-up face & skips smooth Stage 2
+    # Case B: Stage 2 Critical Full-AI Promotion Rule (stage1 >= 0.42 AND bg >= 0.70 -> Full AI >= 0.72)
+    rng = np.random.default_rng(42)
+    noisy_rgb = rng.integers(0, 255, size=(640, 640, 3), dtype=np.uint8)
+    noisy_pil = Image.fromarray(noisy_rgb)
     monkeypatch.setattr(
         detector,
         "_detect_closeup_face",
         lambda _pil, _arr: {
             "face_detected": True,
-            "closeup_qualified": False,
-            "face_detector_used": "haar_alt2",
-            "face_box_px": [460, 200, 540, 280],
-            "face_min_px": 80,
-            "face_area_ratio": 0.0064,
-            "face_crop": None,
+            "closeup_qualified": True,
+            "face_detector_used": "mtcnn",
+            "face_box_px": [220, 220, 420, 420],
+            "face_min_px": 200,
+            "face_area_ratio": 0.10,
+            "face_crop": noisy_pil,
         },
     )
     monkeypatch.setattr(
         detector,
         "_infer_stage1_models",
-        lambda _views, face_crop: {
-            "p_a": 0.16,
-            "p_b": 0.20,
-            "p_c_full": 0.22,
-            "p_c_face": None,
-            "p_b_face": None,
+        lambda _rgb, _views, _face: {
+            "primary_is_smaug": True,
+            "p_primary": 0.48,
+            "p_secondary": 0.46,
+            "p_face_v2": 0.45,
+            "p_face_v1": 0.40,
         },
     )
-    res_mirror = detector.analyze_image_spatial(
-        rgb_pil=smooth_pil,
-        image_rgb=smooth_rgb,
+    res_promoted = detector.analyze_image_spatial(
+        rgb_pil=noisy_pil,
+        image_rgb=noisy_rgb,
         provenance={"provenance_ai_detected": False, "oem_camera_exif": {"camera_fields_present": []}},
-        label="mirror_wall.jpg",
+        label="kaggle_0001_10003.jpg",
     )
-    assert stage2_calls == [], "Smooth walls/ceilings (<2 textured strips) must skip Stage 2 batch pass"
-    assert res_mirror["verdict_tier"] == "authentic"
-    assert res_mirror["verdict"] == "Likely Authentic"
-    assert res_mirror["technical_details"]["stage_exited"] == "stage2_authentic"
-    assert res_mirror["technical_details"]["p_c_face"] == "skipped"
+    assert len(stage2_calls) == 1
+    assert res_promoted["verdict_tier"] == "ai"
+    assert res_promoted["verdict"] == "Likely AI-Generated"
+    assert res_promoted["synthetic_probability"] >= 72.0
+    assert res_promoted["technical_details"]["stage_exited"] == "stage2_ai_promoted"
 
-    # Case C: Stage 1 < 0.65 (authentic subject) + >=2 textured background strips + AI background contrast >= 0.25
-    rng = np.random.default_rng(42)
-    noisy_rgb = rng.integers(0, 255, size=(640, 640, 3), dtype=np.uint8)
-    noisy_pil = Image.fromarray(noisy_rgb)
-    crops_map, _, _ = extract_textured_background_strips(noisy_pil, noisy_rgb, [220, 220, 420, 420])
-    assert len(crops_map) >= 2
-
+    # Case C: True Partial Edit ONLY when stage1_score < 0.42 & bg >= 0.76 & delta >= 0.34
+    monkeypatch.setattr(
+        detector,
+        "_infer_stage1_models",
+        lambda _rgb, _views, _face: {
+            "primary_is_smaug": True,
+            "p_primary": 0.15,
+            "p_secondary": 0.20,
+            "p_face_v2": 0.12,
+            "p_face_v1": 0.15,
+        },
+    )
     res_partial = detector.analyze_image_spatial(
         rgb_pil=noisy_pil,
         image_rgb=noisy_rgb,
         provenance={"provenance_ai_detected": False, "oem_camera_exif": {"camera_fields_present": []}},
         label="real_face_ai_beach.jpg",
     )
-    assert len(stage2_calls) == 1
     assert res_partial["verdict_tier"] == "partial"
     assert res_partial["verdict"] == "Partially AI-Edited"
     assert 46.0 <= res_partial["synthetic_probability"] <= 68.0
     assert res_partial["technical_details"]["stage_exited"] == "stage2_partial"
 
-    # Stage 2 uncertain check (0.42 <= stage1_score < 0.65, background authentic)
-    s2_unc = evaluate_stage2_decision(
-        stage1_score=0.58,
-        whole_score=0.58,
-        face_score=None,
-        bg_ai_score=0.20,
-        bg_ela_delta=0.2,
-        bg_seam_score=5.0,
-    )
+    # Stage 2 uncertain check (0.42 <= stage1_score < 0.58, background authentic)
+    s2_unc = evaluate_stage2_decision(stage1_score=0.50, bg_ai_score=0.20)
     assert s2_unc["verdict_tier"] == "uncertain"
     assert s2_unc["verdict"] == "Uncertain / Needs Review"
 
@@ -440,7 +447,7 @@ def test_detector_v32_waterfall_and_parity(monkeypatch):
     assert web_res["verdict"] == ext_res["verdict"] == frame_res["verdict"]
     assert web_res["verdict_tier"] == ext_res["verdict_tier"] == frame_res["verdict_tier"]
     assert web_res["synthetic_probability"] == ext_res["synthetic_probability"] == frame_res["synthetic_probability"]
-    assert web_res["logic_version"] == "3.2.0"
+    assert web_res["logic_version"] == "3.3.0"
     assert web_res["ela_heatmap"] is not None and web_res["fft_plot"] is not None
     assert ext_res["ela_heatmap"] is None and ext_res["fft_plot"] is None
     detector._executor.shutdown(wait=False)

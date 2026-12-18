@@ -1,4 +1,4 @@
-"""Clean, deterministic 2-Stage Waterfall Deepfake & AI-Edit Detector (v3.2.0)."""
+"""VeriScan v3.3.0 2-Stage Waterfall Detector (Smaug-AI + Dual-Face Specialist + Stage 2 Promotion)."""
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -10,11 +10,13 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 import threading
 import urllib.request
 from typing import Any, Callable
 
 import cv2
+from huggingface_hub import snapshot_download
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 from raiw_source_classify import SourceClassifier
@@ -33,15 +35,17 @@ Image.MAX_IMAGE_PIXELS = 25_000_000
 
 logger = logging.getLogger("veriscan.detector")
 
-DETECTOR_LOGIC_VERSION = "3.2.0"
+DETECTOR_LOGIC_VERSION = "3.3.0"
 MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
 MAX_ANALYSIS_LONG_SIDE = 1024
 MAX_CACHE_ENTRIES = 64
 
-MODEL_A_ID = "Ateeqq/ai-vs-human-image-detector"
-MODEL_B_ID = "prithivMLmods/AI-vs-Deepfake-vs-Real"
-MODEL_C_ID = "prithivMLmods/deepfake-detector-model-v1"
+PRIMARY_SMAUG_MODEL_ID = "abacusai/Smaug-AI-Image-Detector"
+FALLBACK_MODEL_A_ID = "Ateeqq/ai-vs-human-image-detector"
+SECONDARY_MODEL_ID = "prithivMLmods/AI-vs-Deepfake-vs-Real"
+FACE_V2_MODEL_ID = "prithivMLmods/Deep-Fake-Detector-v2-Model"
+FACE_V1_MODEL_ID = "prithivMLmods/deepfake-detector-model-v1"
 RAIW_MODEL_ID = "wiltodelta/raiw-source-classify"
 YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
 YUNET_URL = (
@@ -224,7 +228,7 @@ def _resolve_vit_indices(id2label: dict[Any, str]) -> tuple[int, int, int]:
         elif "real" in lowered:
             real_idx = int(raw_idx)
     if art_idx is None or df_idx is None or real_idx is None:
-        raise RuntimeError(f"Unexpected id2label mapping for {MODEL_B_ID}: {id2label}")
+        raise RuntimeError(f"Unexpected id2label mapping for {SECONDARY_MODEL_ID}: {id2label}")
     return art_idx, df_idx, real_idx
 
 
@@ -281,35 +285,54 @@ def _resolve_yunet_path() -> Path | None:
 
 def compute_stage1_scores(
     *,
-    p_a: float,
-    p_b: float,
-    p_c_full: float,
-    p_c_face: float | None,
-    p_b_face: float | None,
+    p_primary: float,
+    p_secondary: float,
+    primary_is_smaug: bool,
+    p_face_v2: float | None,
+    p_face_v1: float | None,
+    face_min_px: int,
+    face_area_ratio: float,
     raiw_detected: bool,
     raiw_confidence: float,
     has_oem_exif: bool,
 ) -> dict[str, Any]:
-    """Compute Stage 1 whole_score, face_score, and stage1_score strictly per v3.2.0 rules."""
-    if abs(p_a - p_b) <= 0.35:
-        whole_score = 0.50 * p_a + 0.50 * p_b
-    elif p_c_full < 0.45 and not raiw_detected:
-        whole_score = 0.70 * min(p_a, p_b) + 0.30 * max(p_a, p_b)
+    """Compute v3.3.0 Stage 1 whole_score, dual-face face_score, and stage1_score."""
+    if primary_is_smaug:
+        whole_score = 0.75 * p_primary + 0.25 * p_secondary
+        if p_primary >= 0.68:
+            whole_score = max(whole_score, p_primary)
     else:
-        whole_score = 0.50 * p_a + 0.50 * p_b
+        whole_score = 0.55 * p_primary + 0.45 * p_secondary
+        if max(p_primary, p_secondary) >= 0.85:
+            whole_score = max(
+                whole_score,
+                0.75 * max(p_primary, p_secondary) + 0.25 * min(p_primary, p_secondary),
+            )
 
     face_score: float | None = None
-    if p_c_face is not None and p_b_face is not None:
-        face_score = 0.65 * p_c_face + 0.35 * p_b_face
-        if p_c_face >= 0.80:
-            face_score = max(face_score, p_c_face)
+    if p_face_v2 is not None and p_face_v1 is not None:
+        face_score = 0.55 * p_face_v2 + 0.45 * p_face_v1
+
+        # Clear Face-Swap Boost (movie/portrait face swaps with multi-model corroboration)
+        hi_face = max(p_face_v1, p_face_v2)
+        lo_face = min(p_face_v1, p_face_v2)
+        if face_min_px >= 85 and hi_face >= 0.72 and lo_face >= 0.38:
+            face_score = max(face_score, hi_face)
+
+        # Distant Mirror-Selfie Guard
+        if face_min_px < 95 and face_area_ratio < 0.03 and whole_score < 0.45:
+            if not (p_face_v1 >= 0.85 and p_face_v2 >= 0.85):
+                face_score = min(face_score, 0.48)
+
         face_score = round(min(1.0, max(0.0, face_score)), 4)
 
     stage1_score = max(whole_score, face_score) if face_score is not None else whole_score
+
     if raiw_detected and raiw_confidence >= 0.85:
-        stage1_score = max(stage1_score, 0.88)
-    if has_oem_exif and stage1_score < 0.80:
-        stage1_score *= 0.78
+        stage1_score = max(stage1_score, 0.90)
+
+    if has_oem_exif and stage1_score < 0.78:
+        stage1_score *= 0.80
 
     return {
         "whole_score": round(min(1.0, max(0.0, whole_score)), 4),
@@ -321,31 +344,34 @@ def compute_stage1_scores(
 def evaluate_stage2_decision(
     *,
     stage1_score: float,
-    whole_score: float,
-    face_score: float | None,
     bg_ai_score: float | None,
-    bg_ela_delta: float | None,
-    bg_seam_score: float | None,
 ) -> dict[str, Any]:
-    """Run Stage 2 partial-edit gate cleanly ONLY when Stage 1 < 0.65."""
-    subject_ref = face_score if face_score is not None else whole_score
-    ela_confirmed = (
-        (bg_seam_score is not None and bg_seam_score >= 25.0)
-        or (bg_ela_delta is not None and bg_ela_delta >= 1.5)
-    )
-    partial_hit = bg_ai_score is not None and (
-        (bg_ai_score >= 0.75 and (bg_ai_score - subject_ref) >= 0.25)
-        or (bg_ai_score >= 0.84 and ela_confirmed)
-    )
+    """Run v3.3.0 Stage 2 promotion / true partial edit gate ONLY when stage1_score < 0.58."""
+    # Critical Full-AI Promotion Rule (e.g., whole borderline + strong AI background -> Full AI)
+    if bg_ai_score is not None and stage1_score >= 0.42 and bg_ai_score >= 0.70:
+        return {
+            "stage_exited": "stage2_ai_promoted",
+            "verdict_tier": "ai",
+            "verdict": "Likely AI-Generated",
+            "final_score": round(min(1.0, max(bg_ai_score, 0.72)), 4),
+            "manipulation_scope": "Full-Frame AI Generation",
+        }
 
-    if partial_hit and bg_ai_score is not None:
+    # True Partial Edit ONLY when Stage 1 / subject is genuinely Authentic (< 0.42)
+    if (
+        bg_ai_score is not None
+        and stage1_score < 0.42
+        and bg_ai_score >= 0.76
+        and (bg_ai_score - stage1_score) >= 0.34
+    ):
         return {
             "stage_exited": "stage2_partial",
             "verdict_tier": "partial",
             "verdict": "Partially AI-Edited",
-            "final_score": round(min(0.68, max(0.46, 0.40 + 0.32 * bg_ai_score)), 4),
+            "final_score": round(min(0.68, max(0.46, 0.38 + 0.34 * bg_ai_score)), 4),
             "manipulation_scope": "AI Background Replacement / Outpainting",
         }
+
     if stage1_score >= 0.42:
         return {
             "stage_exited": "stage2_authentic",
@@ -354,6 +380,7 @@ def evaluate_stage2_decision(
             "final_score": round(stage1_score, 4),
             "manipulation_scope": "None Confirmed",
         }
+
     return {
         "stage_exited": "stage2_authentic",
         "verdict_tier": "authentic",
@@ -368,7 +395,7 @@ def extract_textured_background_strips(
     image_rgb: np.ndarray,
     face_box_px: list[int] | None,
 ) -> tuple[dict[str, Image.Image], list[str], dict[str, Any]]:
-    """Extract 4 outer background strips (excluding subject center/face) & filter low-texture zones."""
+    """Extract 4 outer background strips (excluding subject/face) & filter low-texture zones."""
     rgb = _ensure_rgb_pil(rgb_pil)
     arr = _ensure_rgb_array(image_rgb)
     h, w = arr.shape[:2]
@@ -420,8 +447,8 @@ def build_simple_checks(
     exif_status: str,
     provenance: dict[str, Any],
 ) -> list[dict[str, str]]:
-    """Build 4 non-contradictory plain-English check items driven strictly by v3.2.0 values."""
-    if whole_score >= 0.65:
+    """Build 4 non-contradictory plain-English check items aligned to 0.42 / 0.58 thresholds."""
+    if whole_score >= 0.58:
         whole_status = "AI Detected"
         whole_summary = f"Whole-image models flagged strong synthetic patterns ({whole_score * 100:.1f}%)."
     elif whole_score >= 0.42:
@@ -432,22 +459,22 @@ def build_simple_checks(
         whole_summary = f"Whole-image models align with natural photography ({whole_score * 100:.1f}%)."
 
     if face_score is not None:
-        if face_score >= 0.65:
+        if face_score >= 0.58:
             face_status = "AI Detected"
-            face_summary = f"Close-up face inspection flagged synthetic facial features ({face_score * 100:.1f}%)."
+            face_summary = f"Dual-model face check flagged synthetic or face-swap artifacts ({face_score * 100:.1f}%)."
         elif face_score >= 0.42:
             face_status = "Needs Review"
-            face_summary = f"Close-up face inspection showed mixed facial signals ({face_score * 100:.1f}%)."
+            face_summary = f"Face check showed borderline facial anomalies ({face_score * 100:.1f}%)."
         else:
             face_status = "Looks Real"
-            face_summary = f"Close-up face inspection found no swap artifacts ({face_score * 100:.1f}%)."
+            face_summary = f"Dual-model face check found no facial swap anomalies ({face_score * 100:.1f}%)."
     else:
         if verdict_tier == "ai":
             face_status = "AI Detected"
             face_summary = "Matches Full-Frame AI generation patterns."
         else:
             face_status = "Looks Real"
-            face_summary = "No close-up face swap anomalies detected (small or distant face skipped)."
+            face_summary = "No eligible close-up face detected; subject matches natural capture."
 
     if verdict_tier == "ai":
         bg_status = "AI Detected"
@@ -489,7 +516,7 @@ def analyze_pil_image(
     file_details: dict[str, Any] | None = None,
     provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Reusable core pipeline ensuring 100% parity across Web, Extension, and live video frames."""
+    """Reusable core pipeline ensuring 100% parity across Web, Extension, and live frames."""
     rgb_pil = _ensure_rgb_pil(pil_image)
     image_rgb = np.asarray(rgb_pil, dtype=np.uint8)
     backend_env = _resolve_backend_env()
@@ -556,13 +583,13 @@ def analyze_pil_image(
     forensic_summary = detection.get("forensic_summary") or {}
     signal_breakdown = dict(detection.get("signal_breakdown") or {})
     technical_details = dict(detection.get("technical_details") or {})
-    signal_breakdown["logic_version"] = DETECTOR_LOGIC_VERSION
-    signal_breakdown["backend_env"] = backend_env
     resolved_tier = detection.get("verdict_tier") or (
         "authentic"
         if str(detection.get("verdict", "")).lower() in ("authentic", "likely authentic")
         else "ai"
     )
+    signal_breakdown["logic_version"] = DETECTOR_LOGIC_VERSION
+    signal_breakdown["backend_env"] = backend_env
     signal_breakdown["verdict_tier"] = resolved_tier
     technical_details["logic_version"] = DETECTOR_LOGIC_VERSION
     technical_details["backend_env"] = backend_env
@@ -620,7 +647,7 @@ def analyze_image_bytes(
 
 
 class DeepfakeDetector:
-    """2-Stage Waterfall detector using YuNet/MTCNN/Haar face gating + 3 HF transformers + optional RAIW."""
+    """v3.3.0 Waterfall detector: Smaug (or Ateeqq fallback) + AI-vs-Deepfake-vs-Real + Dual Face (v2 + v1)."""
 
     def __init__(self) -> None:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -631,65 +658,117 @@ class DeepfakeDetector:
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="veriscan-fx")
         self._bytes_cache: OrderedDict[tuple[str, str, bool], dict[str, Any]] = OrderedDict()
         self._cache_lock = threading.Lock()
+        offline_only = os.getenv("HF_HUB_OFFLINE", "").strip() == "1"
 
-        # Primary Face Detector: OpenCV YuNet ONNX (fast, accurate on tilted & small faces)
+        # Face detectors: MTCNN (tuned [0.55, 0.65, 0.70]) -> OpenCV YuNet -> Multi-Cascade + Tilt Haar
+        self.mtcnn = None
+        try:
+            from facenet_pytorch import MTCNN  # type: ignore
+
+            self.mtcnn = MTCNN(
+                keep_all=True,
+                thresholds=[0.55, 0.65, 0.70],
+                device=self.device,
+            )
+            logger.info("Loaded MTCNN face detector.")
+        except Exception:
+            self.mtcnn = None
+
         self.yunet = None
         yunet_path = _resolve_yunet_path()
         if yunet_path is not None and hasattr(cv2, "FaceDetectorYN"):
             try:
                 self.yunet = cv2.FaceDetectorYN.create(
-                    str(yunet_path), "", (320, 320), score_threshold=0.55, nms_threshold=0.3
+                    str(yunet_path), "", (320, 320), score_threshold=0.50, nms_threshold=0.3
                 )
                 logger.info("Loaded OpenCV YuNet face detector.")
             except Exception:
                 self.yunet = None
 
-        # Secondary Face Detector: MTCNN if facenet-pytorch is present in environment
-        self.mtcnn = None
-        if self.yunet is None:
-            try:
-                from facenet_pytorch import MTCNN  # type: ignore
-
-                self.mtcnn = MTCNN(keep_all=True, device=self.device)
-                logger.info("Loaded MTCNN face detector.")
-            except Exception:
-                self.mtcnn = None
-
-        # Fallback Face Detectors: Haar Frontal Default + Alt2 + Profile
         cascade_dir = cv2.data.haarcascades
         self.face_cascade = cv2.CascadeClassifier(cascade_dir + "haarcascade_frontalface_default.xml")
         self.face_cascade_alt = cv2.CascadeClassifier(cascade_dir + "haarcascade_frontalface_alt2.xml")
         self.face_cascade_profile = cv2.CascadeClassifier(cascade_dir + "haarcascade_profileface.xml")
 
-        # Model A: Modern AI vs Human (Primary Whole-Image)
-        self.ai_processor = AutoImageProcessor.from_pretrained(MODEL_A_ID)
-        self.ai_model = AutoModelForImageClassification.from_pretrained(MODEL_A_ID).to(self.device)
-        self.ai_model.eval()
-        self.ai_id2label = {int(k): str(v) for k, v in self.ai_model.config.id2label.items()}
-        self.ai_pos_idx, self.ai_hum_idx = _resolve_two_class_indices(
-            self.ai_id2label, ("ai", "artificial", "fake"), MODEL_A_ID
-        )
-        logger.info("Loaded Model A (%s) id2label=%s", MODEL_A_ID, self.ai_id2label)
+        # 1. Primary Whole-Image Detector: Smaug-AI-Image-Detector (with safe fallback to Ateeqq)
+        self.smaug_detector = None
+        self.ai_processor = None
+        self.ai_model = None
+        self.ai_id2label: dict[int, str] = {}
+        self.ai_pos_idx = 0
+        self.ai_hum_idx = 1
+        self.primary_model_id = FALLBACK_MODEL_A_ID
 
-        # Model B: AI vs Deepfake vs Real (Secondary Whole-Image + Close-Up Face)
-        self.vit_processor = AutoImageProcessor.from_pretrained(MODEL_B_ID)
-        self.vit_model = AutoModelForImageClassification.from_pretrained(MODEL_B_ID).to(self.device)
+        try:
+            smaug_dir = snapshot_download(PRIMARY_SMAUG_MODEL_ID, local_files_only=offline_only)
+            if smaug_dir not in sys.path:
+                sys.path.insert(0, smaug_dir)
+            from smaug_image_detect import SmaugImageDetect  # type: ignore
+
+            smaug = SmaugImageDetect.from_pretrained(PRIMARY_SMAUG_MODEL_ID)
+            if hasattr(smaug, "to"):
+                smaug = smaug.to(self.device)
+            if hasattr(smaug, "eval"):
+                smaug.eval()
+            self.smaug_detector = smaug
+            self.primary_model_id = PRIMARY_SMAUG_MODEL_ID
+            logger.info("Loaded Primary Whole-Image Detector: %s", PRIMARY_SMAUG_MODEL_ID)
+        except Exception as exc:
+            logger.warning("Smaug-AI unavailable (%s); falling back to %s.", exc, FALLBACK_MODEL_A_ID)
+            self.ai_processor = AutoImageProcessor.from_pretrained(FALLBACK_MODEL_A_ID, local_files_only=offline_only)
+            self.ai_model = AutoModelForImageClassification.from_pretrained(
+                FALLBACK_MODEL_A_ID, local_files_only=offline_only
+            ).to(self.device)
+            self.ai_model.eval()
+            self.ai_id2label = {int(k): str(v) for k, v in self.ai_model.config.id2label.items()}
+            self.ai_pos_idx, self.ai_hum_idx = _resolve_two_class_indices(
+                self.ai_id2label, ("ai", "artificial", "fake"), FALLBACK_MODEL_A_ID
+            )
+            logger.info("Loaded Fallback Primary (%s) id2label=%s", FALLBACK_MODEL_A_ID, self.ai_id2label)
+
+        # 2. Secondary Whole-Image Detector: AI-vs-Deepfake-vs-Real
+        self.vit_processor = AutoImageProcessor.from_pretrained(SECONDARY_MODEL_ID, local_files_only=offline_only)
+        self.vit_model = AutoModelForImageClassification.from_pretrained(
+            SECONDARY_MODEL_ID, local_files_only=offline_only
+        ).to(self.device)
         self.vit_model.eval()
         self.vit_id2label = {int(k): str(v) for k, v in self.vit_model.config.id2label.items()}
         self.vit_art_idx, self.vit_df_idx, self.vit_real_idx = _resolve_vit_indices(self.vit_id2label)
-        logger.info("Loaded Model B (%s) id2label=%s", MODEL_B_ID, self.vit_id2label)
+        logger.info("Loaded Secondary (%s) id2label=%s", SECONDARY_MODEL_ID, self.vit_id2label)
 
-        # Model C: Face Deepfake Specialist
-        self.df_processor = AutoImageProcessor.from_pretrained(MODEL_C_ID)
-        self.df_model = AutoModelForImageClassification.from_pretrained(MODEL_C_ID).to(self.device)
-        self.df_model.eval()
-        self.df_id2label = {int(k): str(v) for k, v in self.df_model.config.id2label.items()}
-        self.df_fake_idx, self.df_real_idx = _resolve_two_class_indices(
-            self.df_id2label, ("fake", "deepfake"), MODEL_C_ID
+        # 3a. Face-Swap Specialist v1: deepfake-detector-model-v1
+        self.df_v1_processor = AutoImageProcessor.from_pretrained(FACE_V1_MODEL_ID, local_files_only=offline_only)
+        self.df_v1_model = AutoModelForImageClassification.from_pretrained(
+            FACE_V1_MODEL_ID, local_files_only=offline_only
+        ).to(self.device)
+        self.df_v1_model.eval()
+        self.df_v1_id2label = {int(k): str(v) for k, v in self.df_v1_model.config.id2label.items()}
+        self.df_v1_fake_idx, self.df_v1_real_idx = _resolve_two_class_indices(
+            self.df_v1_id2label, ("fake", "deepfake"), FACE_V1_MODEL_ID
         )
-        logger.info("Loaded Model C (%s) id2label=%s", MODEL_C_ID, self.df_id2label)
+        logger.info("Loaded Face v1 (%s) id2label=%s", FACE_V1_MODEL_ID, self.df_v1_id2label)
 
-        # Optional RAIW Classifier
+        # 3b. Face-Swap Specialist v2: Deep-Fake-Detector-v2-Model
+        self.df_v2_processor = None
+        self.df_v2_model = None
+        self.df_v2_id2label: dict[int, str] = {}
+        self.df_v2_fake_idx = 1
+        self.df_v2_real_idx = 0
+        try:
+            self.df_v2_processor = AutoImageProcessor.from_pretrained(FACE_V2_MODEL_ID, local_files_only=offline_only)
+            self.df_v2_model = AutoModelForImageClassification.from_pretrained(
+                FACE_V2_MODEL_ID, local_files_only=offline_only
+            ).to(self.device)
+            self.df_v2_model.eval()
+            self.df_v2_id2label = {int(k): str(v) for k, v in self.df_v2_model.config.id2label.items()}
+            self.df_v2_fake_idx, self.df_v2_real_idx = _resolve_two_class_indices(
+                self.df_v2_id2label, ("deepfake", "fake"), FACE_V2_MODEL_ID
+            )
+            logger.info("Loaded Face v2 (%s) id2label=%s", FACE_V2_MODEL_ID, self.df_v2_id2label)
+        except Exception as exc:
+            logger.warning("Face v2 model unavailable (%s); using Face v1 score.", exc)
+
+        # 4. Optional RAIW Source Classifier
         self.raiw_classifier = SourceClassifier.from_pretrained(RAIW_MODEL_ID)
         logger.info("Loaded optional RAIW classifier (%s).", RAIW_MODEL_ID)
 
@@ -699,8 +778,18 @@ class DeepfakeDetector:
         return nullcontext()
 
     def _detect_face_box(self, arr_rgb: np.ndarray) -> tuple[list[int] | None, str]:
-        """Detect largest face box [x, y, w, h] using YuNet / MTCNN -> Haar multi-cascade + tilt fallback."""
+        """Detect largest face box [x, y, w, h] via MTCNN / YuNet -> multi-cascade + tilt/CLAHE Haar."""
         h, w = arr_rgb.shape[:2]
+
+        if getattr(self, "mtcnn", None) is not None:
+            try:
+                boxes, _ = self.mtcnn.detect(Image.fromarray(arr_rgb))
+                if boxes is not None and len(boxes) > 0:
+                    best = max(boxes, key=lambda b: max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1])))
+                    bx0, by0, bx1, by1 = int(best[0]), int(best[1]), int(best[2]), int(best[3])
+                    return [max(0, bx0), max(0, by0), max(1, bx1 - bx0), max(1, by1 - by0)], "mtcnn"
+            except Exception:
+                pass
 
         if getattr(self, "yunet", None) is not None:
             try:
@@ -712,16 +801,6 @@ class DeepfakeDetector:
                     bx, by, bw, bh = int(best[0]), int(best[1]), int(best[2]), int(best[3])
                     if bw >= 24 and bh >= 24:
                         return [max(0, bx), max(0, by), min(w, bw), min(h, bh)], "yunet"
-            except Exception:
-                pass
-
-        if getattr(self, "mtcnn", None) is not None:
-            try:
-                boxes, _ = self.mtcnn.detect(Image.fromarray(arr_rgb))
-                if boxes is not None and len(boxes) > 0:
-                    best = max(boxes, key=lambda b: max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1])))
-                    bx0, by0, bx1, by1 = int(best[0]), int(best[1]), int(best[2]), int(best[3])
-                    return [max(0, bx0), max(0, by0), max(1, bx1 - bx0), max(1, by1 - by0)], "mtcnn"
             except Exception:
                 pass
 
@@ -738,22 +817,27 @@ class DeepfakeDetector:
                 fx, fy, fw, fh = max(detected, key=lambda b: int(b[2]) * int(b[3]))
                 return [int(fx), int(fy), int(fw), int(fh)], name
 
-        # Subtle tilt recovery (-15 / +15 deg) for tilted faces or headphone angles when straight Haar misses
-        for angle in (-15.0, 15.0):
-            clf = getattr(self, "face_cascade_alt", None) or getattr(self, "face_cascade", None)
-            if clf is None or clf.empty():
-                break
-            mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
-            rot = cv2.warpAffine(gray, mat, (w, h))
-            detected = clf.detectMultiScale(rot, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40))
+        # CLAHE contrast boost + subtle tilt recovery for dark movie lighting & tilted portraits
+        clahe_gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+        clf_alt = getattr(self, "face_cascade_alt", None) or getattr(self, "face_cascade", None)
+        if clf_alt is not None and not clf_alt.empty():
+            detected = clf_alt.detectMultiScale(clahe_gray, scaleFactor=1.08, minNeighbors=4, minSize=(36, 36))
             if len(detected) > 0:
                 fx, fy, fw, fh = max(detected, key=lambda b: int(b[2]) * int(b[3]))
-                return [int(fx), int(fy), int(fw), int(fh)], "haar_tilted"
+                return [int(fx), int(fy), int(fw), int(fh)], "haar_clahe"
+
+            for angle in (-15.0, 15.0):
+                mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
+                rot = cv2.warpAffine(clahe_gray, mat, (w, h))
+                detected = clf_alt.detectMultiScale(rot, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40))
+                if len(detected) > 0:
+                    fx, fy, fw, fh = max(detected, key=lambda b: int(b[2]) * int(b[3]))
+                    return [int(fx), int(fy), int(fw), int(fh)], "haar_tilted"
 
         return None, "none"
 
     def _detect_closeup_face(self, rgb_pil: Image.Image, image_rgb: np.ndarray) -> dict[str, Any]:
-        """Detect face; eligible ONLY when face_area_ratio >= 0.05 and face_min_px >= 64 (+25% padding)."""
+        """Resolution-aware face gate: eligible if face_min_px >= 72 OR (face_min_px >= 52 and ratio >= 0.02)."""
         rgb = _ensure_rgb_pil(rgb_pil)
         arr = _ensure_rgb_array(image_rgb)
         h, w = arr.shape[:2]
@@ -773,7 +857,7 @@ class DeepfakeDetector:
         fx, fy, fw, fh = box_xywh
         face_min_px = int(min(fw, fh))
         face_area_ratio = round((fw * fh) / float(max(1, w * h)), 5)
-        closeup_qualified = (face_area_ratio >= 0.05) and (face_min_px >= 64)
+        closeup_qualified = (face_min_px >= 72) or (face_min_px >= 52 and face_area_ratio >= 0.02)
 
         face_crop = None
         if closeup_qualified:
@@ -806,60 +890,96 @@ class DeepfakeDetector:
             "prob": float(res.synthetic_probability),
         }
 
+    def _extract_smaug_prob(self, pil_img: Image.Image) -> float:
+        """Invoke SmaugImageDetect and normalize output cleanly into [0.0, 1.0]."""
+        with torch.inference_mode(), self._autocast_ctx():
+            raw = self.smaug_detector(pil_img)
+        if isinstance(raw, dict):
+            val = raw.get("ai_probability", raw.get("probability", raw.get("score", 0.0)))
+        elif isinstance(raw, torch.Tensor):
+            val = float(raw.detach().float().mean().item())
+        elif isinstance(raw, (list, tuple)):
+            val = float(raw[0])
+        else:
+            val = float(raw)
+        return min(1.0, max(0.0, float(val)))
+
     def _infer_stage1_models(
         self,
+        rgb_pil: Image.Image,
         full_views: list[Image.Image],
         face_crop: Image.Image | None,
-    ) -> dict[str, float | None]:
-        """Stage 1 forward passes: Model A on full image, Model B & C batched across full + face crop."""
-        a_inputs = {k: v.to(self.device) for k, v in self.ai_processor(images=full_views, return_tensors="pt").items()}
-        bc_images = list(full_views) + ([face_crop] if face_crop is not None else [])
-        b_inputs = {k: v.to(self.device) for k, v in self.vit_processor(images=bc_images, return_tensors="pt").items()}
-        c_inputs = {k: v.to(self.device) for k, v in self.df_processor(images=bc_images, return_tensors="pt").items()}
+    ) -> dict[str, Any]:
+        """Stage 1 forward passes across Primary (Smaug or Ateeqq), Secondary, and Dual-Face."""
+        if getattr(self, "smaug_detector", None) is not None:
+            p_primary = self._extract_smaug_prob(rgb_pil)
+            primary_is_smaug = True
+        else:
+            a_inputs = {k: v.to(self.device) for k, v in self.ai_processor(images=full_views, return_tensors="pt").items()}
+            with torch.inference_mode(), self._autocast_ctx():
+                a_probs = torch.softmax(self.ai_model(**a_inputs).logits.float().cpu(), dim=-1)
+            p_primary = float(a_probs[:, self.ai_pos_idx].mean().item())
+            primary_is_smaug = False
 
+        b_inputs = {k: v.to(self.device) for k, v in self.vit_processor(images=full_views, return_tensors="pt").items()}
         with torch.inference_mode(), self._autocast_ctx():
-            a_probs = torch.softmax(self.ai_model(**a_inputs).logits.float().cpu(), dim=-1)
             b_probs = torch.softmax(self.vit_model(**b_inputs).logits.float().cpu(), dim=-1)
-            c_probs = torch.softmax(self.df_model(**c_inputs).logits.float().cpu(), dim=-1)
+        p_secondary = float((b_probs[:, self.vit_art_idx] + b_probs[:, self.vit_df_idx]).mean().item())
 
-        n_full = len(full_views)
-        p_a = float(a_probs[:, self.ai_pos_idx].mean().item())
-        p_b = float((b_probs[:n_full, self.vit_art_idx] + b_probs[:n_full, self.vit_df_idx]).mean().item())
-        p_c_full = float(c_probs[:n_full, self.df_fake_idx].mean().item())
+        p_face_v1 = None
+        p_face_v2 = None
+        if face_crop is not None:
+            v1_inputs = {
+                k: v.to(self.device) for k, v in self.df_v1_processor(images=[face_crop], return_tensors="pt").items()
+            }
+            with torch.inference_mode(), self._autocast_ctx():
+                v1_probs = torch.softmax(self.df_v1_model(**v1_inputs).logits.float().cpu(), dim=-1)
+            p_face_v1 = min(1.0, max(0.0, float(v1_probs[0, self.df_v1_fake_idx].item())))
 
-        p_c_face = float(c_probs[n_full, self.df_fake_idx].item()) if face_crop is not None else None
-        p_b_face = (
-            float((b_probs[n_full, self.vit_art_idx] + b_probs[n_full, self.vit_df_idx]).item())
-            if face_crop is not None
-            else None
-        )
+            if getattr(self, "df_v2_model", None) is not None and self.df_v2_processor is not None:
+                v2_inputs = {
+                    k: v.to(self.device)
+                    for k, v in self.df_v2_processor(images=[face_crop], return_tensors="pt").items()
+                }
+                with torch.inference_mode(), self._autocast_ctx():
+                    v2_probs = torch.softmax(self.df_v2_model(**v2_inputs).logits.float().cpu(), dim=-1)
+                p_face_v2 = min(1.0, max(0.0, float(v2_probs[0, self.df_v2_fake_idx].item())))
+            else:
+                p_face_v2 = p_face_v1
 
         return {
-            "p_a": min(1.0, max(0.0, p_a)),
-            "p_b": min(1.0, max(0.0, p_b)),
-            "p_c_full": min(1.0, max(0.0, p_c_full)),
-            "p_c_face": min(1.0, max(0.0, p_c_face)) if p_c_face is not None else None,
-            "p_b_face": min(1.0, max(0.0, p_b_face)) if p_b_face is not None else None,
+            "primary_is_smaug": primary_is_smaug,
+            "p_primary": min(1.0, max(0.0, p_primary)),
+            "p_secondary": min(1.0, max(0.0, p_secondary)),
+            "p_face_v2": p_face_v2,
+            "p_face_v1": p_face_v1,
         }
 
     def _infer_stage2_bg(self, bg_crops: list[Image.Image]) -> float | None:
-        """Stage 2 single batched pass of Model A & Model B over textured outer background strips."""
+        """Stage 2 scoring of textured outer background strips via active Primary + Secondary models."""
         if not bg_crops:
             return None
 
         fitted = [ImageOps.fit(crop, (384, 384), method=Image.Resampling.BICUBIC) for crop in bg_crops]
-        a_inputs = {k: v.to(self.device) for k, v in self.ai_processor(images=fitted, return_tensors="pt").items()}
-        b_inputs = {k: v.to(self.device) for k, v in self.vit_processor(images=fitted, return_tensors="pt").items()}
 
+        if getattr(self, "smaug_detector", None) is not None:
+            p_prim_list = [self._extract_smaug_prob(crop) for crop in bg_crops]
+            w_p, w_s = 0.70, 0.30
+        else:
+            a_inputs = {k: v.to(self.device) for k, v in self.ai_processor(images=fitted, return_tensors="pt").items()}
+            with torch.inference_mode(), self._autocast_ctx():
+                a_probs = torch.softmax(self.ai_model(**a_inputs).logits.float().cpu(), dim=-1)
+            p_prim_list = [float(a_probs[idx, self.ai_pos_idx].item()) for idx in range(len(fitted))]
+            w_p, w_s = 0.55, 0.45
+
+        b_inputs = {k: v.to(self.device) for k, v in self.vit_processor(images=fitted, return_tensors="pt").items()}
         with torch.inference_mode(), self._autocast_ctx():
-            a_probs = torch.softmax(self.ai_model(**a_inputs).logits.float().cpu(), dim=-1)
             b_probs = torch.softmax(self.vit_model(**b_inputs).logits.float().cpu(), dim=-1)
 
         strip_scores: list[float] = []
-        for idx in range(len(fitted)):
-            bg_p_a = float(a_probs[idx, self.ai_pos_idx].item())
-            bg_p_b = float((b_probs[idx, self.vit_art_idx] + b_probs[idx, self.vit_df_idx]).item())
-            strip_scores.append(min(1.0, max(0.0, 0.55 * bg_p_a + 0.45 * bg_p_b)))
+        for idx, bg_p in enumerate(p_prim_list):
+            bg_s = float((b_probs[idx, self.vit_art_idx] + b_probs[idx, self.vit_df_idx]).item())
+            strip_scores.append(min(1.0, max(0.0, w_p * bg_p + w_s * bg_s)))
 
         top_two = sorted(strip_scores, reverse=True)[:2]
         return round(sum(top_two) / float(len(top_two)), 4)
@@ -872,12 +992,12 @@ class DeepfakeDetector:
         label: str = "image",
         is_video: bool = False,
     ) -> dict[str, Any]:
-        """Run strict 2-Stage Waterfall pipeline on a single RGB image."""
+        """Run strict v3.3.0 2-Stage Waterfall pipeline on an RGB image."""
         rgb = _ensure_rgb_pil(rgb_pil)
         arr = _ensure_rgb_array(image_rgb)
         rgb, arr = _downscale_for_analysis(rgb, arr, max_side=MAX_ANALYSIS_LONG_SIDE)
 
-        # STAGE 1: Full AI / Deepfake Gate
+        # STAGE 1: Full AI & Dual-Face Gate
         face_info = self._detect_closeup_face(rgb, arr)
         full_views = _build_aspect_preserving_views(rgb, max_views=3)
 
@@ -888,15 +1008,19 @@ class DeepfakeDetector:
             raiw_future = self._executor.submit(self._infer_raiw, rgb)
             raiw_res = None
 
-        s1_models = self._infer_stage1_models(full_views, face_info["face_crop"])
+        s1_models = self._infer_stage1_models(rgb, full_views, face_info["face_crop"])
         if raiw_res is None and raiw_future is not None:
             raiw_res = raiw_future.result()
 
-        p_a = float(s1_models["p_a"])
-        p_b = float(s1_models["p_b"])
-        p_c_full = float(s1_models["p_c_full"])
-        p_c_face = float(s1_models["p_c_face"]) if s1_models["p_c_face"] is not None else None
-        p_b_face = float(s1_models["p_b_face"]) if s1_models["p_b_face"] is not None else None
+        primary_is_smaug = bool(s1_models.get("primary_is_smaug"))
+        primary_model_name = (
+            getattr(self, "primary_model_id", None)
+            or (PRIMARY_SMAUG_MODEL_ID if primary_is_smaug else FALLBACK_MODEL_A_ID)
+        )
+        p_primary = float(s1_models["p_primary"])
+        p_secondary = float(s1_models["p_secondary"])
+        p_face_v2 = float(s1_models["p_face_v2"]) if s1_models.get("p_face_v2") is not None else None
+        p_face_v1 = float(s1_models["p_face_v1"]) if s1_models.get("p_face_v1") is not None else None
 
         raiw_detected = bool((raiw_res or {}).get("detected"))
         raiw_confidence = float((raiw_res or {}).get("confidence") or 0.0)
@@ -904,11 +1028,13 @@ class DeepfakeDetector:
         has_oem_exif, exif_status = _has_intact_oem_exif(provenance)
 
         s1 = compute_stage1_scores(
-            p_a=p_a,
-            p_b=p_b,
-            p_c_full=p_c_full,
-            p_c_face=p_c_face,
-            p_b_face=p_b_face,
+            p_primary=p_primary,
+            p_secondary=p_secondary,
+            primary_is_smaug=primary_is_smaug,
+            p_face_v2=p_face_v2,
+            p_face_v1=p_face_v1,
+            face_min_px=face_info["face_min_px"],
+            face_area_ratio=face_info["face_area_ratio"],
             raiw_detected=raiw_detected,
             raiw_confidence=raiw_confidence,
             has_oem_exif=has_oem_exif,
@@ -921,36 +1047,31 @@ class DeepfakeDetector:
         bg_ai_score: float | None = None
         bg_ela_delta: float | None = None
 
-        # HARD EXIT GATE — Full AI / Deepfake (DO NOT RUN STAGE 2)
-        if stage1_score >= 0.65:
+        # HARD EXIT GATE — Full AI / Face-Swap (>= 0.58)
+        if stage1_score >= 0.58:
             stage_exited = "stage1_ai"
             verdict_tier = "ai"
             verdict = "Likely AI-Generated"
             final_score = stage1_score
             manipulation_scope = (
                 "Facial Deepfake / Face-Swap"
-                if (face_score is not None and face_score >= 0.65 and whole_score < 0.50)
+                if (face_score is not None and face_score >= 0.58 and whole_score < 0.45)
                 else "Full-Frame AI Generation"
             )
         else:
-            # STAGE 2: Background / Partial Edit Check (ONLY when Stage 1 < 0.65)
+            # STAGE 2: Background / Partial Edit Check (ONLY when stage1_score < 0.58)
             crops_map, _, perim_fx = extract_textured_background_strips(
                 rgb, arr, face_info["face_box_px"]
             )
             textured_bg_strips = list(crops_map.keys())
             bg_ela_delta = round(float(perim_fx.get("max_ela_mean_diff") or 0.0), 3)
-            bg_seam_score = round(float(perim_fx.get("outpaint_seam_score") or 0.0), 2)
 
             if len(textured_bg_strips) >= 2:
                 bg_ai_score = self._infer_stage2_bg(list(crops_map.values()))
 
             s2 = evaluate_stage2_decision(
                 stage1_score=stage1_score,
-                whole_score=whole_score,
-                face_score=face_score,
                 bg_ai_score=bg_ai_score,
-                bg_ela_delta=bg_ela_delta,
-                bg_seam_score=bg_seam_score,
             )
             stage_exited = s2["stage_exited"]
             verdict_tier = s2["verdict_tier"]
@@ -961,25 +1082,24 @@ class DeepfakeDetector:
         synthetic_probability = round(final_score * 100.0, 2)
 
         if verdict_tier == "ai":
-            where_ai = (
-                "Close-up facial deepfake patterns detected on the subject face."
-                if manipulation_scope == "Facial Deepfake / Face-Swap"
-                else "Full-frame AI synthesis detected across both subject and background."
-            )
-            where_authentic = (
-                "Outer surroundings appear secondary to facial deepfake artifacts."
-                if manipulation_scope == "Facial Deepfake / Face-Swap"
-                else "No verified authentic camera regions detected."
-            )
+            if stage_exited == "stage2_ai_promoted":
+                where_ai = "Elevated Stage 1 signal confirmed by high AI patterns across outer background regions."
+                where_authentic = "No verified authentic camera regions detected."
+            elif manipulation_scope == "Facial Deepfake / Face-Swap":
+                where_ai = "Dual face-swap detectors flagged manipulation on the subject's face."
+                where_authentic = "Outer frame regions showed lower whole-image synthetic signal."
+            else:
+                where_ai = "Whole-image neural detectors flagged full-frame AI generation."
+                where_authentic = "No verified authentic camera regions detected."
         elif verdict_tier == "partial":
             where_ai = "Outer background strips show strong AI replacement or outpainting signals."
-            where_authentic = "Central subject aligned with natural photography before Stage 2 background scan."
+            where_authentic = "Central subject passed Stage 1 authenticity checks."
         elif verdict_tier == "uncertain":
-            where_ai = "Borderline whole-image synthetic score detected without strong background contrast."
-            where_authentic = "Inconclusive; manual inspection recommended."
+            where_ai = "Borderline Stage 1 signal without clear background AI contrast."
+            where_authentic = "Inconclusive; manual review recommended."
         else:
             where_ai = "None — neural classifiers indicate natural capture."
-            where_authentic = "Both subject and background align with authentic camera photography."
+            where_authentic = "Subject and background align with authentic camera photography."
 
         simple_checks = build_simple_checks(
             verdict_tier=verdict_tier,
@@ -994,27 +1114,30 @@ class DeepfakeDetector:
         technical_details = {
             "logic_version": DETECTOR_LOGIC_VERSION,
             "backend_env": backend_env,
-            "stage_exited": stage_exited,
-            "p_a": round(p_a, 4),
-            "p_b": round(p_b, 4),
-            "p_c_full": round(p_c_full, 4),
-            "p_c_face": round(p_c_face, 4) if p_c_face is not None else "skipped",
-            "p_b_face": round(p_b_face, 4) if p_b_face is not None else "skipped",
+            "primary_model": primary_model_name,
+            "p_primary": round(p_primary, 4),
+            "p_secondary": round(p_secondary, 4),
+            "p_face_v2": round(p_face_v2, 4) if p_face_v2 is not None else "skipped",
+            "p_face_v1": round(p_face_v1, 4) if p_face_v1 is not None else "skipped",
             "whole_score": whole_score,
             "face_score": face_score if face_score is not None else "skipped",
-            "face_box_px": face_info["face_box_px"],
             "face_min_px": face_info["face_min_px"],
             "face_area_ratio": face_info["face_area_ratio"],
+            "face_box_px": face_info["face_box_px"],
             "face_detector_used": face_info["face_detector_used"],
             "textured_bg_strips": textured_bg_strips,
             "bg_ai_score": bg_ai_score,
             "bg_ela_delta": bg_ela_delta,
+            "stage_exited": stage_exited,
             "has_oem_exif": has_oem_exif,
             "final_score": final_score,
-            # Drawer compatibility fields
-            "full_image_ai": round(p_a * 100.0, 2),
-            "deepfake_siglip": round((p_c_face if p_c_face is not None else p_c_full) * 100.0, 2),
-            "ai_vs_df_synthetic": round(p_b * 100.0, 2),
+            # Drawer & PDF compatibility fields
+            "p_a": round(p_primary, 4),
+            "p_b": round(p_secondary, 4),
+            "p_c_face": round(p_face_v1, 4) if p_face_v1 is not None else "skipped",
+            "full_image_ai": round(p_primary * 100.0, 2),
+            "deepfake_siglip": round((face_score if face_score is not None else p_primary) * 100.0, 2),
+            "ai_vs_df_synthetic": round(p_secondary * 100.0, 2),
             "raiw_score": round(raiw_confidence * 100.0, 2) if (raiw_detected and raiw_confidence >= 0.85) else 0.0,
             "raiw_status": f"AI ({raiw_label})" if (raiw_detected and raiw_confidence >= 0.85) else "Ignored (Unknown / Low)",
             "face_ai": round((face_score if face_score is not None else whole_score) * 100.0, 2),
@@ -1027,10 +1150,10 @@ class DeepfakeDetector:
             "backend_env": backend_env,
             "verdict_tier": verdict_tier,
             "manipulation_type": manipulation_scope,
-            "ai_detector_score": round(p_a * 100.0, 2),
-            "vit_ai_score": round(p_b * 100.0, 2),
-            "siglip_score": round((p_c_face if p_c_face is not None else p_c_full) * 100.0, 2),
-            "face_synthetic_score": round((face_score if face_score is not None else p_c_full) * 100.0, 2),
+            "ai_detector_score": round(p_primary * 100.0, 2),
+            "vit_ai_score": round(p_secondary * 100.0, 2),
+            "siglip_score": round((face_score if face_score is not None else whole_score) * 100.0, 2),
+            "face_synthetic_score": round((face_score if face_score is not None else whole_score) * 100.0, 2),
             "background_synthetic_score": round(bg_ai_score * 100.0, 2) if bg_ai_score is not None else round(whole_score * 100.0, 2),
             "raiw_source_score": round(raiw_confidence * 100.0, 2) if (raiw_detected and raiw_confidence >= 0.85) else 0.0,
             "raiw_detected": bool(raiw_detected and raiw_confidence >= 0.85),
@@ -1041,9 +1164,9 @@ class DeepfakeDetector:
             "provenance_tool": provenance.get("source_tool"),
             "provenance_status": provenance.get("provenance_status") or "Informational Only",
             "raw_model_scores": {
-                "full_image_ai": round(p_a * 100.0, 2),
-                "deepfake_siglip": round(p_c_full * 100.0, 2),
-                "ai_vs_df_vs_real": round(p_b * 100.0, 2),
+                "full_image_ai": round(p_primary * 100.0, 2),
+                "deepfake_siglip": round((p_face_v1 if p_face_v1 is not None else 0.0) * 100.0, 2),
+                "ai_vs_df_vs_real": round(p_secondary * 100.0, 2),
             },
             "technical_details": technical_details,
         }
@@ -1055,8 +1178,8 @@ class DeepfakeDetector:
             "zone_breakdown": [
                 {"zone": "Stage 1 Whole Image", "score": round(whole_score * 100.0, 2), "status": simple_checks[0]["status"]},
                 {
-                    "zone": "Stage 1 Face Crop",
-                    "score": round(face_score * 100.0, 2) if face_score is not None else round(p_c_full * 100.0, 2),
+                    "zone": "Stage 1 Dual-Face Crop",
+                    "score": round(face_score * 100.0, 2) if face_score is not None else 0.0,
                     "status": simple_checks[1]["status"],
                 },
                 {
@@ -1073,10 +1196,13 @@ class DeepfakeDetector:
                 {
                     "label": label,
                     "v": DETECTOR_LOGIC_VERSION,
+                    "primary": primary_model_name,
                     "stage": stage_exited,
                     "tier": verdict_tier,
-                    "p_a": round(p_a, 4),
-                    "p_b": round(p_b, 4),
+                    "p_primary": round(p_primary, 4),
+                    "p_secondary": round(p_secondary, 4),
+                    "p_face_v2": p_face_v2,
+                    "p_face_v1": p_face_v1,
                     "face": face_score,
                     "bg": bg_ai_score,
                     "final": final_score,
@@ -1117,7 +1243,7 @@ class DeepfakeDetector:
         )
 
     def score_frames_batched(self, frame_pils: list[Image.Image], label_prefix: str = "frame") -> list[dict[str, Any]]:
-        """Score extracted video frames through Stage 1 waterfall core cleanly."""
+        """Score extracted video frames through v3.3.0 Stage 1 waterfall cleanly."""
         if not frame_pils:
             return []
 
@@ -1127,14 +1253,16 @@ class DeepfakeDetector:
             arr = _ensure_rgb_array(np.asarray(rgb, dtype=np.uint8))
             face_info = self._detect_closeup_face(rgb, arr)
             views = _build_aspect_preserving_views(rgb, max_views=1)
-            ms = self._infer_stage1_models(views, face_info["face_crop"])
+            ms = self._infer_stage1_models(rgb, views, face_info["face_crop"])
             raiw = self._infer_raiw(rgb)
             s1 = compute_stage1_scores(
-                p_a=float(ms["p_a"]),
-                p_b=float(ms["p_b"]),
-                p_c_full=float(ms["p_c_full"]),
-                p_c_face=float(ms["p_c_face"]) if ms["p_c_face"] is not None else None,
-                p_b_face=float(ms["p_b_face"]) if ms["p_b_face"] is not None else None,
+                p_primary=float(ms["p_primary"]),
+                p_secondary=float(ms["p_secondary"]),
+                primary_is_smaug=bool(ms["primary_is_smaug"]),
+                p_face_v2=float(ms["p_face_v2"]) if ms.get("p_face_v2") is not None else None,
+                p_face_v1=float(ms["p_face_v1"]) if ms.get("p_face_v1") is not None else None,
+                face_min_px=face_info["face_min_px"],
+                face_area_ratio=face_info["face_area_ratio"],
                 raiw_detected=bool(raiw["detected"]),
                 raiw_confidence=float(raiw["confidence"]),
                 has_oem_exif=False,
@@ -1142,9 +1270,11 @@ class DeepfakeDetector:
             results.append(
                 {
                     "score": round(s1["stage1_score"] * 100.0, 2),
-                    "siglip_score": round(float(ms["p_c_full"]) * 100.0, 2),
-                    "ai_detector_score": round(float(ms["p_a"]) * 100.0, 2),
-                    "vit_ai_score": round(float(ms["p_b"]) * 100.0, 2),
+                    "siglip_score": round(
+                        (s1["face_score"] if s1["face_score"] is not None else ms["p_primary"]) * 100.0, 2
+                    ),
+                    "ai_detector_score": round(float(ms["p_primary"]) * 100.0, 2),
+                    "vit_ai_score": round(float(ms["p_secondary"]) * 100.0, 2),
                     "raiw_source_score": round(float(raiw["confidence"]) * 100.0, 2)
                     if (raiw["detected"] and raiw["confidence"] >= 0.85)
                     else 0.0,
