@@ -414,6 +414,7 @@ export default function App() {
             />
             <VerdictCard
               verdict={analysis?.verdict}
+              verdictTier={analysis?.verdict_tier}
               syntheticProbability={analysis?.synthetic_probability}
               manipulationType={analysis?.manipulation_type}
               averageFakeScore={analysis?.average_fake_score}

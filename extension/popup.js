@@ -43,35 +43,34 @@ function decodeFilename(raw) {
   }
 }
 
-function getToneClass(verdict) {
-  const lower = (verdict || "").toLowerCase();
-  if (
-    lower.includes("partially") ||
-    lower.includes("suspicious") ||
-    lower.includes("uncertain") ||
-    lower.includes("needs review")
-  ) return "amber";
-  if (
-    lower.includes("manipulated") ||
-    lower.includes("ai-generated") ||
-    lower.includes("deepfake")
-  ) {
-    return "crimson";
+function resolveVerdictTier(verdictTier, verdict, prob) {
+  const tier = String(verdictTier || "").trim().toLowerCase();
+  if (tier === "ai" || tier === "partial" || tier === "uncertain" || tier === "authentic") {
+    return tier;
   }
+  const lower = (verdict || "").toLowerCase();
+  if (lower.includes("partially")) return "partial";
+  if (lower.includes("suspicious") || lower.includes("uncertain") || lower.includes("needs review")) return "uncertain";
+  if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) return "ai";
+  if (typeof prob === "number" && Number.isFinite(prob)) {
+    if (prob >= 65) return "ai";
+    if (prob >= 42) return "uncertain";
+  }
+  return "authentic";
+}
+
+function getToneClass(verdict, verdictTier, prob) {
+  const tier = resolveVerdictTier(verdictTier, verdict, prob);
+  if (tier === "partial" || tier === "uncertain") return "amber";
+  if (tier === "ai") return "crimson";
   return "emerald";
 }
 
-function getFriendlyVerdict(verdict) {
-  const lower = (verdict || "").toLowerCase();
-  if (lower.includes("partially")) return "Partially AI-Edited";
-  if (lower.includes("suspicious") || lower.includes("uncertain") || lower.includes("needs review")) return "Uncertain / Needs Review";
-  if (
-    lower.includes("manipulated") ||
-    lower.includes("ai-generated") ||
-    lower.includes("deepfake")
-  ) {
-    return "Likely AI-Generated";
-  }
+function getFriendlyVerdict(verdict, verdictTier, prob) {
+  const tier = resolveVerdictTier(verdictTier, verdict, prob);
+  if (tier === "partial") return "Partially AI-Edited";
+  if (tier === "uncertain") return "Uncertain / Needs Review";
+  if (tier === "ai") return "Likely AI-Generated";
   return "Likely Authentic";
 }
 
@@ -138,7 +137,7 @@ function buildFallbackChecks(record) {
 }
 
 function renderModeUI() {
-  if (modeUrlLabel) modeUrlLabel.textContent = "Modal Cloud · v3.0.0";
+  if (modeUrlLabel) modeUrlLabel.textContent = "Modal Cloud · v3.2.0";
 }
 
 function checkHealth() {
@@ -174,17 +173,18 @@ function renderLatestScan(record) {
   activeScanId = record.id || null;
   latestScanCard.style.display = "block";
 
-  const tone = getToneClass(record.verdict);
-  const friendlyTitle = getFriendlyVerdict(record.verdict);
   const rawProb = Number(record.synthetic_probability ?? record.ai_probability ?? 0);
   const prob = Number.isFinite(rawProb) ? Math.min(100, Math.max(0, rawProb)) : 0;
-  const scope = record.manipulation_scope || record.manipulation_type || "None Detected";
   const sb = record.signal_breakdown || {};
+  const tier = record.verdict_tier || sb.verdict_tier || "";
+  const tone = getToneClass(record.verdict, tier, prob);
+  const friendlyTitle = getFriendlyVerdict(record.verdict, tier, prob);
+  const scope = record.manipulation_scope || record.manipulation_type || "None Detected";
   const fs = record.forensic_summary || {};
   const fd = record.file_details || {};
   const thumb = sanitizeImageSrc(record.thumbnailUrl || (record.sourceUrl && record.sourceUrl !== "local_upload" ? record.sourceUrl : ""));
   const td = record.technical_details && typeof record.technical_details === "object" ? record.technical_details : {};
-  const logicVersion = record.logic_version || td.logic_version || sb.logic_version || "3.0.0";
+  const logicVersion = record.logic_version || td.logic_version || sb.logic_version || "3.2.0";
   const backendEnv = record.backend_env || td.backend_env || sb.backend_env || "modal";
   const scanTime = formatScanSeconds(record.processing_ms);
   const metaParts = [fd.resolution || "", scanTime ? `Scanned in ${scanTime}` : ""].filter(Boolean);
@@ -251,7 +251,10 @@ function renderLatestScan(record) {
         <div class="kv-row"><span>RAIW Source</span><span class="kv-val">${safeNumber(td.raiw_score ?? sb.raiw_source_score, 0).toFixed(1)}% (${escapeHtml(td.raiw_status || sb.raiw_status || (sb.raiw_detected ? "AI" : "Inconclusive / Unknown"))})</span></div>
         <div class="kv-row"><span>EXIF Status</span><span class="kv-val">${escapeHtml(td.exif_status || sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped"))}</span></div>
         <div class="kv-row"><span>Face / Border AI</span><span class="kv-val">${safeNumber(td.face_ai ?? sb.face_synthetic_score ?? record.face_score, 0).toFixed(1)}% / ${safeNumber(td.border_ai ?? sb.background_synthetic_score ?? record.background_score, 0).toFixed(1)}%</span></div>
-        ${td.model_c_face_crop !== undefined ? `<div class="kv-row"><span>Close-Up Face (Model C)</span><span class="kv-val">${typeof td.model_c_face_crop === "number" ? `${(safeNumber(td.model_c_face_crop, 0) * 100).toFixed(1)}%` : escapeHtml(String(td.model_c_face_crop))}</span></div>` : ""}
+        ${td.stage_exited ? `<div class="kv-row"><span>Stage Exited</span><span class="kv-val">${escapeHtml(String(td.stage_exited))}</span></div>` : ""}
+        ${(td.p_c_face ?? td.model_c_face_crop) !== undefined ? `<div class="kv-row"><span>Close-Up Face (Model C)</span><span class="kv-val">${typeof (td.p_c_face ?? td.model_c_face_crop) === "number" ? `${(safeNumber(td.p_c_face ?? td.model_c_face_crop, 0) * 100).toFixed(1)}%` : escapeHtml(String(td.p_c_face ?? td.model_c_face_crop))}</span></div>` : ""}
+        ${td.face_detector_used ? `<div class="kv-row"><span>Face Detector / Area</span><span class="kv-val">${escapeHtml(String(td.face_detector_used))} (${(safeNumber(td.face_area_ratio, 0) * 100).toFixed(1)}%)</span></div>` : ""}
+        ${typeof td.bg_ai_score === "number" ? `<div class="kv-row"><span>Stage 2 Textured BG AI</span><span class="kv-val">${(safeNumber(td.bg_ai_score, 0) * 100).toFixed(1)}% (ELA ${safeNumber(td.bg_ela_delta, 0).toFixed(2)})</span></div>` : ""}
         <div class="kv-row"><span>Logic / Env</span><span class="kv-val">v${escapeHtml(logicVersion)} (${escapeHtml(backendEnv)})</span></div>
         ${fs.where_ai_included ? `<div class="hint" style="margin-top: 6px;"><strong style="color: var(--text-primary);">Where AI Detected:</strong> ${escapeHtml(fs.where_ai_included)}</div>` : ""}
         ${fs.where_authentic ? `<div class="hint" style="margin-top: 4px;"><strong style="color: var(--text-primary);">Where Authentic:</strong> ${escapeHtml(fs.where_authentic)}</div>` : ""}
@@ -286,8 +289,9 @@ function renderHistory(items) {
   }
   historyList.innerHTML = currentHistoryItems
     .map((item, idx) => {
-      const tone = getToneClass(item.verdict);
-      const prob = Math.min(100, Math.max(0, safeNumber(item.synthetic_probability ?? item.ai_probability, 0))).toFixed(1);
+      const rawItemProb = safeNumber(item.synthetic_probability ?? item.ai_probability, 0);
+      const prob = Math.min(100, Math.max(0, rawItemProb)).toFixed(1);
+      const tone = getToneClass(item.verdict, item.verdict_tier, rawItemProb);
       const thumb = sanitizeImageSrc(item.thumbnailUrl || "");
       const isActive = activeScanId && item.id === activeScanId;
       return `

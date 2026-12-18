@@ -22,7 +22,8 @@ model_cache_volume = modal.Volume.from_name(
 veriscan_secrets = modal.Secret.from_name("veriscan-secrets")
 
 PRELOAD_MODELS_SCRIPT = (
-    "import os; "
+    "import os, urllib.request; "
+    "os.makedirs('/opt/veriscan-hf-cache', exist_ok=True); "
     "os.environ['HF_HOME']='/opt/veriscan-hf-cache'; "
     "os.environ['HF_HUB_DISABLE_XET']='1'; "
     "from transformers import AutoImageProcessor, AutoModelForImageClassification; "
@@ -34,7 +35,11 @@ PRELOAD_MODELS_SCRIPT = (
     "]; "
     "[ (AutoImageProcessor.from_pretrained(m), AutoModelForImageClassification.from_pretrained(m)) for m in models ]; "
     "SourceClassifier.from_pretrained('wiltodelta/raiw-source-classify'); "
-    "print('Preloaded all VeriScan v3.0.0 models')"
+    "urllib.request.urlretrieve("
+    "'https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx', "
+    "'/opt/veriscan-hf-cache/face_detection_yunet_2023mar.onnx'"
+    "); "
+    "print('Preloaded all VeriScan v3.2.0 models + YuNet face detector')"
 )
 
 base_image = (
@@ -55,6 +60,7 @@ image = (
         {
             "ENV": "production",
             "HF_HOME": HF_CACHE_DIR,
+            "VERISCAN_YUNET_PATH": f"{HF_CACHE_DIR}/face_detection_yunet_2023mar.onnx",
             "HF_HUB_DISABLE_XET": "1",
             "OMP_NUM_THREADS": "4",
             "MKL_NUM_THREADS": "4",

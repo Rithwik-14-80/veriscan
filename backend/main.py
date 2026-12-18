@@ -180,13 +180,13 @@ def health_check() -> dict[str, Any]:
     return {"status": "ok", "model_ready": model_ready}
 
 
-def _video_verdict_from_score(score: float) -> tuple[str, str]:
-    """Map peak video frame score to v3.0.0 40/65 verdict and manipulation scope."""
+def _video_verdict_from_score(score: float) -> tuple[str, str, str]:
+    """Map peak video frame score to v3.2.0 42/65 verdict, tier, and manipulation scope."""
     if score >= 65.0:
-        return "Likely AI-Generated", "Temporal AI / Deepfake Video"
-    if score >= 40.0:
-        return "Uncertain / Needs Review", "Borderline Temporal Signal"
-    return "Likely Authentic", "None Detected"
+        return "Likely AI-Generated", "ai", "Temporal AI / Deepfake Video"
+    if score >= 42.0:
+        return "Uncertain / Needs Review", "uncertain", "None Confirmed"
+    return "Likely Authentic", "authentic", "None Detected"
 
 
 @app.post("/api/analyze-image")
@@ -239,6 +239,7 @@ async def analyze_image(
     return {
         "scan_id": scan_record.id,
         "verdict": analysis["verdict"],
+        "verdict_tier": analysis["verdict_tier"],
         "synthetic_probability": analysis["synthetic_probability"],
         "manipulation_type": analysis["manipulation_type"],
         "manipulation_scope": analysis["manipulation_scope"],
@@ -291,6 +292,7 @@ async def analyze_extension_image(
 
     return {
         "verdict": analysis["verdict"],
+        "verdict_tier": analysis["verdict_tier"],
         "synthetic_probability": analysis["synthetic_probability"],
         "manipulation_scope": analysis["manipulation_scope"],
         "manipulation_type": analysis["manipulation_type"],
@@ -425,17 +427,18 @@ async def analyze_video(
 
     if peak_spatial is not None:
         verdict = peak_spatial["verdict"]
+        verdict_tier = peak_spatial.get("verdict_tier", "authentic")
         manipulation_type = peak_spatial["manipulation_type"]
         # Reconcile temporal peak frame score with spatial verdict when frame-level signal is strong.
         if verdict in ("Likely Authentic", "Authentic") and highest_fake_score >= 65.0:
-            verdict, manipulation_type = _video_verdict_from_score(highest_fake_score)
+            verdict, verdict_tier, manipulation_type = _video_verdict_from_score(highest_fake_score)
             overall_prob = highest_fake_score
         elif verdict in ("Likely Authentic", "Authentic"):
-            overall_prob = round(min(39.0, max(peak_spatial["synthetic_probability"], average_fake_score)), 2)
+            overall_prob = round(min(41.0, max(peak_spatial["synthetic_probability"], average_fake_score)), 2)
         else:
             overall_prob = round(max(peak_spatial["synthetic_probability"], highest_fake_score), 2)
     else:
-        verdict, manipulation_type = _video_verdict_from_score(highest_fake_score)
+        verdict, verdict_tier, manipulation_type = _video_verdict_from_score(highest_fake_score)
         overall_prob = highest_fake_score
 
     file_details = {
@@ -493,6 +496,7 @@ async def analyze_video(
     return {
         "scan_id": scan_record.id,
         "verdict": verdict,
+        "verdict_tier": verdict_tier,
         "average_fake_score": average_fake_score,
         "highest_fake_score": highest_fake_score,
         "synthetic_probability": overall_prob,

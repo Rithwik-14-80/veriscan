@@ -30,7 +30,7 @@ def main(argv: list[str]) -> int:
     print("Loading VeriScan v3.0.0 models...")
     detector = DeepfakeDetector()
 
-    header = f"{'Filename':<28} | {'Model A':>7} | {'Model B':>7} | {'Model C':>7} | {'Face':>8} | {'Final %':>7} | {'Verdict'}"
+    header = f"{'Filename':<28} | {'Stage':<16} | {'p_a':>6} | {'p_b':>6} | {'Face':>7} | {'BG':>7} | {'Final %':>7} | {'Tier'}"
     print("\n" + header)
     print("-" * len(header))
 
@@ -42,19 +42,24 @@ def main(argv: list[str]) -> int:
                 include_visuals=False,
             )
         except ImageValidationError as exc:
-            print(f"{path.name:<28} | {'ERROR':>7} | {'-':>7} | {'-':>7} | {'-':>8} | {'-':>7} | {exc.detail}")
+            print(f"{path.name:<28} | {'error':<16} | {'-':>6} | {'-':>6} | {'-':>7} | {'-':>7} | {'-':>7} | {exc.detail}")
             continue
 
         td = res.get("technical_details") or {}
         name_col = path.name[:28]
+        stage_col = str(td.get("stage_exited") or "-")[:16]
+        face_col = _format_pct(td.get("face_score")) if isinstance(td.get("face_score"), (int, float)) else "skipped"
+        bg_col = _format_pct(td.get("bg_ai_score")) if isinstance(td.get("bg_ai_score"), (int, float)) else "skipped"
+        tier_col = str(res.get("verdict_tier") or "-")
         print(
             f"{name_col:<28} | "
-            f"{_format_pct(td.get('model_a_ai_vs_human')):>7} | "
-            f"{_format_pct(td.get('model_b_ai_df_real')):>7} | "
-            f"{_format_pct(td.get('model_c_deepfake_full')):>7} | "
-            f"{_format_pct(td.get('model_c_face_crop')):>8} | "
+            f"{stage_col:<16} | "
+            f"{_format_pct(td.get('p_a')):>6} | "
+            f"{_format_pct(td.get('p_b')):>6} | "
+            f"{face_col:>7} | "
+            f"{bg_col:>7} | "
             f"{float(res['synthetic_probability']):6.2f}% | "
-            f"{res['verdict']}"
+            f"{tier_col}"
         )
 
     print("")

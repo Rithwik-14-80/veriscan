@@ -359,17 +359,23 @@ export async function generateForensicPdf({ analysis, originalUrl, user }) {
   y += 6;
 
   // Executive Verdict Banner (Page 1)
+  const tier = String(analysis.verdict_tier || "").trim().toLowerCase();
   const verdictLower = (analysis.verdict || "").toLowerCase();
   const isPartial =
-    verdictLower.includes("partially") ||
-    verdictLower.includes("uncertain") ||
-    verdictLower.includes("needs review") ||
-    verdictLower.includes("suspicious");
+    tier === "partial" ||
+    tier === "uncertain" ||
+    (!tier &&
+      (verdictLower.includes("partially") ||
+        verdictLower.includes("uncertain") ||
+        verdictLower.includes("needs review") ||
+        verdictLower.includes("suspicious")));
   const isManipulated =
-    !isPartial &&
-    (verdictLower.includes("manipulated") ||
-      verdictLower.includes("ai-generated") ||
-      verdictLower.includes("deepfake"));
+    tier === "ai" ||
+    (!tier &&
+      !isPartial &&
+      (verdictLower.includes("manipulated") ||
+        verdictLower.includes("ai-generated") ||
+        verdictLower.includes("deepfake")));
 
   const palette = isPartial
     ? PDF_VERDICT_PALETTE.warning

@@ -11,19 +11,34 @@ import {
 import LocalizationSummaryPanel from "./LocalizationSummaryPanel.jsx";
 import ReactiveButton from "./ReactiveButton.jsx";
 
-function getVerdictTheme(verdict, isVideo) {
-  const lower = (verdict || "").toLowerCase();
-  if (
-    lower.includes("partially") ||
-    lower.includes("suspicious") ||
-    lower.includes("uncertain") ||
-    lower.includes("needs review")
-  ) {
-    const isPartial = lower.includes("partially");
+function resolveVerdictTier(verdictTier, verdict, syntheticProbability) {
+  const tier = String(verdictTier || "").trim().toLowerCase();
+  if (tier === "ai" || tier === "partial" || tier === "uncertain" || tier === "authentic") {
+    return tier;
+  }
+  const lower = String(verdict || "").toLowerCase();
+  if (lower.includes("partially")) return "partial";
+  if (lower.includes("uncertain") || lower.includes("needs review") || lower.includes("suspicious")) {
+    return "uncertain";
+  }
+  if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) {
+    return "ai";
+  }
+  if (typeof syntheticProbability === "number" && !Number.isNaN(syntheticProbability)) {
+    if (syntheticProbability >= 65) return "ai";
+    if (syntheticProbability >= 42) return "uncertain";
+  }
+  return "authentic";
+}
+
+function getVerdictTheme(verdictTier, verdict, isVideo, syntheticProbability) {
+  const tier = resolveVerdictTier(verdictTier, verdict, syntheticProbability);
+  if (tier === "partial") {
     return {
+      tier,
       tone: "amber",
-      friendlyTitle: isPartial ? "Partially AI-Edited" : "Uncertain / Needs Review",
-      badgeText: isPartial ? "PARTIAL EDIT" : "NEEDS REVIEW",
+      friendlyTitle: "Partially AI-Edited",
+      badgeText: "PARTIAL EDIT",
       cardClass: "border-[#FBBF24]/40 bg-[#FBBF24]/14",
       iconWrapClass: "border border-[#FBBF24]/30 bg-[#FBBF24]/15 text-[#FBBF24]",
       titleClass: "text-[#FBBF24]",
@@ -33,11 +48,27 @@ function getVerdictTheme(verdict, isVideo) {
       Icon: AlertTriangle,
     };
   }
-  if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) {
+  if (tier === "uncertain") {
     return {
+      tier,
+      tone: "amber",
+      friendlyTitle: "Uncertain / Needs Review",
+      badgeText: "NEEDS REVIEW",
+      cardClass: "border-[#FBBF24]/40 bg-[#FBBF24]/14",
+      iconWrapClass: "border border-[#FBBF24]/30 bg-[#FBBF24]/15 text-[#FBBF24]",
+      titleClass: "text-[#FBBF24]",
+      pillClass: "border border-[#FBBF24]/40 bg-[#FBBF24]/14 text-[#FBBF24]",
+      barClass: "bg-gradient-to-r from-[#34D399] via-[#FBBF24] to-[#FBBF24]",
+      scoreClass: "text-[#FBBF24]",
+      Icon: AlertTriangle,
+    };
+  }
+  if (tier === "ai") {
+    return {
+      tier,
       tone: "crimson",
-      friendlyTitle: "Likely AI-Generated / Deepfake",
-      badgeText: lower.includes("provenance") ? "PROVENANCE AI" : "HIGH RISK",
+      friendlyTitle: "Likely AI-Generated",
+      badgeText: "HIGH RISK",
       cardClass: "border-[#F43F5E]/40 bg-[#F43F5E]/14",
       iconWrapClass: "border border-[#F43F5E]/30 bg-[#F43F5E]/15 text-[#F43F5E]",
       titleClass: "text-[#F43F5E]",
@@ -48,6 +79,7 @@ function getVerdictTheme(verdict, isVideo) {
     };
   }
   return {
+    tier: "authentic",
     tone: "emerald",
     friendlyTitle: isVideo ? "Likely Authentic Video" : "Likely Authentic Photo",
     badgeText: "AUTHENTIC",
@@ -61,32 +93,25 @@ function getVerdictTheme(verdict, isVideo) {
   };
 }
 
-function getFriendlyExplanation(verdict, manipulationType, isVideo) {
-  const lower = (verdict || "").toLowerCase();
+function getFriendlyExplanation(tier, manipulationType, isVideo) {
   const scope = (manipulationType || "").toLowerCase();
 
-  if (lower.includes("suspicious") || lower.includes("uncertain") || lower.includes("needs review")) {
+  if (tier === "uncertain") {
     return "Whole-image neural detectors showed moderate or mixed synthetic signals; manual review is recommended.";
   }
 
-  if (lower.includes("partially")) {
-    if (scope.includes("outpainting")) {
-      return "The central subject looks real, while the outer borders appear extended or filled in by AI.";
-    }
-    if (scope.includes("background")) {
-      return "The main subject looks genuine, while the background shows strong signs of AI replacement.";
-    }
-    return "Only part of this image shows signs of AI editing while other regions look like a real camera photo.";
+  if (tier === "partial") {
+    return "The central subject looks real, while outer background regions show strong signs of AI replacement or outpainting.";
   }
 
-  if (lower.includes("manipulated") || lower.includes("ai-generated") || lower.includes("deepfake")) {
-    if (scope.includes("face-swap")) {
+  if (tier === "ai") {
+    if (scope.includes("face-swap") || scope.includes("facial deepfake")) {
       return "Strong signs of facial replacement or deepfake blending were found on the subject's face.";
     }
     if (isVideo) {
       return "Our detectors found strong signs of synthetic manipulation across sampled video frames.";
     }
-    return "Our detectors found strong signs that this entire image was created by AI.";
+    return "Our detectors found strong signs that this entire image was generated or heavily altered by AI.";
   }
 
   return isVideo
@@ -177,6 +202,7 @@ function buildFallbackChecks({ verdict, manipulationType, signalBreakdown }) {
 
 export default function VerdictCard({
   verdict,
+  verdictTier,
   syntheticProbability,
   manipulationType,
   averageFakeScore,
@@ -199,7 +225,7 @@ export default function VerdictCard({
       : null;
 
   const hasResult = verdict !== null && verdict !== undefined;
-  const theme = getVerdictTheme(verdict, isVideo);
+  const theme = getVerdictTheme(verdictTier, verdict, isVideo, syntheticProbability);
   const VerdictIcon = theme.Icon;
   const clampedProb =
     typeof syntheticProbability === "number"
@@ -211,7 +237,7 @@ export default function VerdictCard({
       ? simpleChecks
       : buildFallbackChecks({ verdict, manipulationType, signalBreakdown });
 
-  const plainExplanation = getFriendlyExplanation(verdict, manipulationType, isVideo);
+  const plainExplanation = getFriendlyExplanation(theme.tier, manipulationType, isVideo);
 
   return (
     <section className="cyber-card rounded-2xl p-5">
@@ -285,8 +311,8 @@ export default function VerdictCard({
                 style={{ width: `${clampedProb}%` }}
               />
               <div
-                title="40% review threshold"
-                className="absolute top-0 bottom-0 left-[40%] w-px bg-[var(--text-primary)]/25"
+                title="42% review threshold"
+                className="absolute top-0 bottom-0 left-[42%] w-px bg-[var(--text-primary)]/25"
               />
               <div
                 title="65% AI threshold"
@@ -296,7 +322,7 @@ export default function VerdictCard({
 
             <div className="mt-2 flex justify-between font-mono text-[10px] text-[var(--text-muted)]">
               <span>0% Real</span>
-              <span>40% Review</span>
+              <span>42% Review</span>
               <span>65% AI</span>
               <span>100%</span>
             </div>
@@ -446,17 +472,43 @@ export default function VerdictCard({
                     <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
                       <span className="text-[var(--text-secondary)]">Logic Version / Env</span>
                       <span className="font-mono text-[11px] text-[var(--text-primary)]">
-                        v{signalBreakdown.logic_version || signalBreakdown.technical_details?.logic_version || "3.0.0"} (
+                        v{signalBreakdown.logic_version || signalBreakdown.technical_details?.logic_version || "3.2.0"} (
                         {signalBreakdown.backend_env || signalBreakdown.technical_details?.backend_env || "local"})
                       </span>
                     </div>
-                    {signalBreakdown.technical_details?.model_c_face_crop !== undefined && (
+                    {signalBreakdown.technical_details?.stage_exited && (
                       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
-                        <span className="text-[var(--text-secondary)]">Model C (Close-Up Face)</span>
+                        <span className="text-[var(--text-secondary)]">Waterfall Stage Exited</span>
+                        <span className="font-mono text-[11px] text-[var(--text-primary)]">
+                          {signalBreakdown.technical_details.stage_exited}
+                        </span>
+                      </div>
+                    )}
+                    {(signalBreakdown.technical_details?.p_c_face ?? signalBreakdown.technical_details?.model_c_face_crop) !== undefined && (
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                        <span className="text-[var(--text-secondary)]">Close-Up Face (Model C)</span>
                         <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
-                          {typeof signalBreakdown.technical_details.model_c_face_crop === "number"
-                            ? `${(Number(signalBreakdown.technical_details.model_c_face_crop) * 100).toFixed(1)}%`
-                            : String(signalBreakdown.technical_details.model_c_face_crop)}
+                          {typeof (signalBreakdown.technical_details.p_c_face ?? signalBreakdown.technical_details.model_c_face_crop) === "number"
+                            ? `${(Number(signalBreakdown.technical_details.p_c_face ?? signalBreakdown.technical_details.model_c_face_crop) * 100).toFixed(1)}%`
+                            : String(signalBreakdown.technical_details.p_c_face ?? signalBreakdown.technical_details.model_c_face_crop)}
+                        </span>
+                      </div>
+                    )}
+                    {signalBreakdown.technical_details?.face_detector_used && (
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                        <span className="text-[var(--text-secondary)]">Face Detector / Area</span>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
+                          {signalBreakdown.technical_details.face_detector_used} (
+                          {(Number(signalBreakdown.technical_details.face_area_ratio ?? 0) * 100).toFixed(1)}%)
+                        </span>
+                      </div>
+                    )}
+                    {typeof signalBreakdown.technical_details?.bg_ai_score === "number" && (
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                        <span className="text-[var(--text-secondary)]">Stage 2 Textured BG AI</span>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
+                          {(Number(signalBreakdown.technical_details.bg_ai_score) * 100).toFixed(1)}% (ELA{" "}
+                          {Number(signalBreakdown.technical_details.bg_ela_delta ?? 0).toFixed(2)})
                         </span>
                       </div>
                     )}

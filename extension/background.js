@@ -44,28 +44,29 @@ function extractProbability(result) {
   return Math.min(100, Math.max(0, raw));
 }
 
-function getBadgeSpec(probability) {
+function getBadgeSpec(probability, verdictTier) {
   const pct = Number.isFinite(Number(probability))
     ? Math.min(100, Math.max(0, Number(probability)))
     : 0;
   const text = `${Math.round(pct)}%`;
-  if (pct >= 65) {
+  const tier = String(verdictTier || "").trim().toLowerCase();
+  if (tier === "ai" || (!tier && pct >= 65)) {
     return { text, color: "#EF4444" };
   }
-  if (pct >= 40) {
+  if (tier === "partial" || tier === "uncertain" || (!tier && pct >= 42)) {
     return { text, color: "#F59E0B" };
   }
   return { text, color: "#10B981" };
 }
 
-function updateToolbarBadge(probabilityOrNull) {
+function updateToolbarBadge(probabilityOrNull, verdictTier = "") {
   try {
     if (!chrome.action || typeof chrome.action.setBadgeText !== "function") return;
     if (probabilityOrNull === null || probabilityOrNull === undefined || probabilityOrNull === "") {
       chrome.action.setBadgeText({ text: "" });
       return;
     }
-    const { text, color } = getBadgeSpec(probabilityOrNull);
+    const { text, color } = getBadgeSpec(probabilityOrNull, verdictTier);
     chrome.action.setBadgeBackgroundColor({ color });
     if (typeof chrome.action.setBadgeTextColor === "function") {
       chrome.action.setBadgeTextColor({ color: "#FFFFFF" });
@@ -328,6 +329,7 @@ async function analyzeAndRecord(blob, filename, sourceUrl) {
   const normalizedResult = {
     ...result,
     verdict: result?.verdict || "Unknown",
+    verdict_tier: result?.verdict_tier || "",
     synthetic_probability: prob,
     manipulation_scope: result?.manipulation_scope || result?.manipulation_type || "None Detected",
     simple_checks: Array.isArray(result?.simple_checks) ? result.simple_checks : [],
@@ -347,7 +349,7 @@ async function analyzeAndRecord(blob, filename, sourceUrl) {
     timestamp: Date.now(),
   };
   await saveScanResult(scanRecord);
-  updateToolbarBadge(prob);
+  updateToolbarBadge(prob, normalizedResult.verdict_tier);
   return { result: normalizedResult, scanRecord };
 }
 
