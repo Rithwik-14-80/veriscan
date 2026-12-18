@@ -1,7 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import {
   createUserWithEmailAndPassword,
+  deleteUser,
+  EmailAuthProvider,
   onAuthStateChanged,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
@@ -10,7 +14,11 @@ import {
   updateProfile,
 } from "firebase/auth";
 import { auth, googleProvider } from "../services/firebase.js";
-import { fetchCurrentUser, revokeBackendSession } from "../services/api.js";
+import {
+  deleteUserAccount,
+  fetchCurrentUser,
+  revokeBackendSession,
+} from "../services/api.js";
 
 const AuthContext = createContext(null);
 
@@ -58,6 +66,8 @@ export function AuthProvider({ children }) {
           firebaseUser.displayName ||
           (firebaseUser.email ? firebaseUser.email.split("@")[0] : "VeriScan Operator"),
         email: profile.email || firebaseUser.email || "",
+        photo_url: firebaseUser.photoURL || null,
+        created_at: profile.created_at || firebaseUser.metadata?.creationTime || null,
         emailVerified: true,
       });
       setPendingEmail("");
@@ -72,6 +82,8 @@ export function AuthProvider({ children }) {
           firebaseUser.displayName ||
           (firebaseUser.email ? firebaseUser.email.split("@")[0] : "VeriScan Operator"),
         email: firebaseUser.email || "",
+        photo_url: firebaseUser.photoURL || null,
+        created_at: firebaseUser.metadata?.creationTime || null,
         emailVerified: true,
       });
       setPendingEmail("");
@@ -203,6 +215,57 @@ export function AuthProvider({ children }) {
     await clearSessionState();
   }, [clearSessionState]);
 
+  const deleteAccount = useCallback(async ({ password = "" } = {}) => {
+    const activeFirebaseUser = auth.currentUser;
+    if (!activeFirebaseUser) {
+      throw new Error("No active session found. Please sign in again.");
+    }
+
+    const result = await deleteUserAccount();
+
+    if (!result?.deleted_firebase) {
+      try {
+        await deleteUser(activeFirebaseUser);
+      } catch (err) {
+        const code = err?.code || "";
+        if (code === "auth/requires-recent-login") {
+          const isGoogle = activeFirebaseUser.providerData?.some(
+            (provider) => provider?.providerId === "google.com"
+          );
+          if (isGoogle) {
+            await reauthenticateWithPopup(activeFirebaseUser, googleProvider);
+            await deleteUser(activeFirebaseUser);
+          } else if (password && activeFirebaseUser.email) {
+            const cred = EmailAuthProvider.credential(activeFirebaseUser.email, password);
+            await reauthenticateWithCredential(activeFirebaseUser, cred);
+            await deleteUser(activeFirebaseUser);
+          } else {
+            const reauthErr = new Error(
+              "Please enter your account password to confirm deletion."
+            );
+            reauthErr.code = "auth/requires-recent-login";
+            throw reauthErr;
+          }
+        } else if (code !== "auth/user-not-found") {
+          throw new Error(mapFirebaseAuthError(err));
+        }
+      }
+    }
+
+    try {
+      await signOut(auth);
+    } catch {
+      // Account is already deleted; ensure local state resets cleanly.
+    } finally {
+      setUser(null);
+      setPendingEmail("");
+      setRequiresEmailVerification(false);
+      setSessionGeneration((prev) => prev + 1);
+    }
+
+    return result;
+  }, []);
+
   return (
     <AuthContext.Provider
       value={{
@@ -218,6 +281,7 @@ export function AuthProvider({ children }) {
         resendVerification,
         refreshVerificationStatus,
         logout,
+        deleteAccount,
         handleUnauthorized,
       }}
     >

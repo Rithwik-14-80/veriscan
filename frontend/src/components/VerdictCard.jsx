@@ -441,10 +441,37 @@ export default function VerdictCard({
                     <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
                       <span className="text-[var(--text-secondary)]">Logic Version / Env</span>
                       <span className="font-mono text-[11px] text-[var(--text-primary)]">
-                        v{signalBreakdown.logic_version || signalBreakdown.technical_details?.logic_version || "2.2.0"} (
+                        v{signalBreakdown.logic_version || signalBreakdown.technical_details?.logic_version || "2.4.0"} (
                         {signalBreakdown.backend_env || signalBreakdown.technical_details?.backend_env || "local"})
                       </span>
                     </div>
+                    {typeof (signalBreakdown.technical_details?.face_min_px ?? signalBreakdown.face_min_px) === "number" && (
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                        <span className="text-[var(--text-secondary)]">Face Resolution / Weight</span>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
+                          {Number(signalBreakdown.technical_details?.face_min_px ?? signalBreakdown.face_min_px)}px (
+                          {(Number(signalBreakdown.technical_details?.face_area_ratio ?? signalBreakdown.face_area_ratio ?? 0) * 100).toFixed(1)}% area, wt{" "}
+                          {Number(signalBreakdown.technical_details?.face_weight ?? 1).toFixed(2)})
+                        </span>
+                      </div>
+                    )}
+                    {Array.isArray(signalBreakdown.technical_details?.ignored_low_texture_strips) &&
+                      signalBreakdown.technical_details.ignored_low_texture_strips.length > 0 && (
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                        <span className="text-[var(--text-secondary)]">Filtered Smooth Strips</span>
+                        <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                          {signalBreakdown.technical_details.ignored_low_texture_strips.join(", ")}
+                        </span>
+                      </div>
+                    )}
+                    {typeof signalBreakdown.technical_details?.border_ela_delta === "number" && (
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                        <span className="text-[var(--text-secondary)]">Border ELA Delta</span>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
+                          {Number(signalBreakdown.technical_details.border_ela_delta).toFixed(2)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
                       <span className="text-[var(--text-secondary)]">EXIF Status</span>
                       <span className="font-mono text-[11px] text-[var(--text-primary)]">

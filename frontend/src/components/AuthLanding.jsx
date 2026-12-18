@@ -20,6 +20,8 @@ export default function AuthLanding({
   onCheckVerification,
   onResendVerification,
   onSignOutPending,
+  onNavigatePrivacy,
+  statusNotice,
 }) {
   const [authTab, setAuthTab] = useState("login");
   const [apiStatus, setApiStatus] = useState("checking");
@@ -171,7 +173,12 @@ export default function AuthLanding({
             <ForensicShowcase />
           </div>
 
-          <div className="order-1 lg:order-2 lg:sticky lg:top-24 lg:col-span-5">
+          <div className="order-1 space-y-4 lg:order-2 lg:sticky lg:top-24 lg:col-span-5">
+            {statusNotice && (
+              <div className="rounded-xl border border-[rgba(52,211,153,0.35)] bg-[var(--accent-primary-muted)] px-4 py-3 text-xs text-[var(--accent-primary)]">
+                {statusNotice}
+              </div>
+            )}
             <TiltCard3D
               id="auth-card"
               maxTilt={5}
@@ -270,13 +277,20 @@ export default function AuthLanding({
             >
               Terms of Service
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveLegalDoc("privacy")}
+            <a
+              href="/privacy"
+              onClick={(event) => {
+                if (onNavigatePrivacy) {
+                  event.preventDefault();
+                  onNavigatePrivacy();
+                } else {
+                  setActiveLegalDoc("privacy");
+                }
+              }}
               className="cursor-pointer transition-colors hover:text-[var(--accent-primary)]"
             >
               Privacy Policy
-            </button>
+            </a>
             <button
               type="button"
               onClick={() => setActiveLegalDoc("cookies")}

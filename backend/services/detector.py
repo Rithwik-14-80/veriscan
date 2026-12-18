@@ -31,7 +31,7 @@ Image.MAX_IMAGE_PIXELS = 25_000_000
 
 logger = logging.getLogger("veriscan.detector")
 
-DETECTOR_LOGIC_VERSION = "2.2.0"
+DETECTOR_LOGIC_VERSION = "2.4.0"
 MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
 
@@ -785,12 +785,14 @@ def build_simple_checks(
     perimeter_score: float,
     provenance: dict[str, Any],
     face_deepfake_score: float = 0.0,
+    face_min_px: int = 0,
+    textured_bg_anomaly: bool = False,
 ) -> list[dict[str, str]]:
-    """Build 4 strictly honest per-signal check rows without false overrides from noisy single detectors."""
+    """Build 4 strictly honest per-signal check rows without false alarms on tiny faces or flat walls."""
     verdict_lower = (verdict or "").lower()
     is_partial = "partially" in verdict_lower
     is_suspicious = "suspicious" in verdict_lower
-    is_face_swap = manipulation_type.startswith("Face-Swap Deepfake")
+    is_face_swap = manipulation_type.startswith("Face-Swap Deepfake") or "Facial Manipulation" in manipulation_type
     is_full_ai = (not is_partial) and (not is_suspicious) and (not is_face_swap) and (
         "manipulated" in verdict_lower or "ai-generated" in verdict_lower or "deepfake" in verdict_lower
     )
@@ -805,41 +807,43 @@ def build_simple_checks(
         whole_summary = (
             "Parts of this image show signs of manipulation while other regions look closer to a real photo."
             if (is_partial or is_face_swap)
-            else "Multiple detectors showed borderline synthetic signals; manual review is recommended."
+            else "Multiple independent signals showed moderate synthetic suspicion; manual review is recommended."
         )
     else:
         whole_status = "Authentic"
         whole_summary = (
-            "Whole-image checks look consistent with a natural photograph (mild borderline variance did not trigger consensus)."
+            "Whole-image checks look consistent with a natural photograph (mild single-model variance did not trigger consensus)."
             if global_ai >= 40.0
             else "Multi-detector whole-image checks look consistent with a natural photograph."
         )
 
-    # Strictly per-signal Face check: never flip to AI Detected unless face metrics exceeded threshold.
-    effective_face_metric = max(face_score, face_deepfake_score)
-    if effective_face_metric >= 65.0 or is_face_swap:
+    # Strictly per-signal Face check: never turn red on tiny/low-res faces (< 120px) unless localized swap confirmed.
+    effective_face_metric = max(face_score, face_deepfake_score) if face_min_px >= 120 else face_score
+    if is_face_swap or (face_min_px >= 140 and face_score >= 72.0):
         face_status = "AI Detected"
         face_summary = "Strong signs of facial manipulation, synthesis, or deepfake blending were found around the face."
-    elif effective_face_metric >= 45.0:
+    elif face_min_px >= 120 and effective_face_metric >= 48.0:
         face_status = "Suspicious"
         face_summary = "Moderate facial texture anomalies were detected and may indicate retouching or synthesis."
     else:
         face_status = "Authentic"
-        face_summary = "Facial deepfake and subject-region checks look consistent with a real face."
+        face_summary = (
+            "Small/distant face region showed no corroborated manipulation signals."
+            if (0 < face_min_px < 120)
+            else "Facial deepfake and subject-region checks look consistent with a real face."
+        )
 
-    # Strictly per-signal Background check: never flip to AI Detected on single-detector bokeh spikes.
+    # Strictly per-signal Background check: only flag red when textured strips + forensic seam discontinuity confirmed.
     bg_peak = max(background_score, perimeter_score)
-    if verdict_lower != "authentic" and (
-        bg_peak >= 60.0 or (is_partial and bg_peak >= 55.0 and ("Background" in manipulation_type or "Outpainting" in manipulation_type))
-    ):
+    if textured_bg_anomaly or (is_full_ai and bg_peak >= 80.0):
         bg_status = "AI Detected"
-        bg_summary = "The background or outer edges show strong synthetic generation or outpainting patterns."
-    elif bg_peak >= 45.0:
+        bg_summary = "Textured outer background regions and ELA seam checks show synthetic generation patterns."
+    elif is_partial and "Background" in manipulation_type:
         bg_status = "Suspicious"
-        bg_summary = "Outer edges show moderate texture or compression differences worth reviewing."
+        bg_summary = "Outer background regions show synthetic or re-encoding differences relative to the central subject."
     else:
         bg_status = "Authentic"
-        bg_summary = "The background and outer borders look natural with no strong AI fill."
+        bg_summary = "Background walls, borders, and compression patterns look natural with no confirmed AI fill."
 
     c2pa_info = provenance.get("c2pa") or {}
     if provenance.get("provenance_ai_detected"):
@@ -1171,6 +1175,7 @@ class DeepfakeDetector:
         raw_zone_scores: dict[str, float] = {}
         zone_scores: dict[str, float] = {}
         border_lap_vars: dict[str, float] = {}
+        border_edge_ratios: dict[str, float] = {}
         for idx, (zone_name, crop) in enumerate(raw_zones):
             raw_ai_pct = round(float(cal_probs[idx, self.ai_pos_idx].item()) * 100.0, 2)
             raw_zone_scores[zone_name] = raw_ai_pct
@@ -1178,18 +1183,24 @@ class DeepfakeDetector:
                 zone_scores[zone_name] = raw_ai_pct
                 continue
 
-            crop_gray = cv2.cvtColor(np.asarray(crop, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
-            lap_var = float(cv2.Laplacian(crop_gray, cv2.CV_32F).var())
+            crop_gray_u8 = cv2.cvtColor(np.asarray(crop, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+            lap_var = float(cv2.Laplacian(crop_gray_u8, cv2.CV_64F).var())
+            canny = cv2.Canny(crop_gray_u8, 60, 150)
+            edge_ratio = float(np.count_nonzero(canny)) / float(max(1, canny.size))
             border_lap_vars[zone_name] = round(lap_var, 1)
-            # Dampen flat, smooth, or heavily blurred low-res wall/sky borders so bokeh doesn't mimic outpainting.
-            tex_weight = min(1.0, max(0.15, lap_var / 35.0))
-            zone_scores[zone_name] = round(raw_ai_pct * tex_weight, 2)
+            border_edge_ratios[zone_name] = round(edge_ratio, 4)
+            # Exclude low-texture walls, ceilings, marble counters, and bokeh (lap_var < 85 or edge_ratio < 0.035).
+            if lap_var < 85.0 or edge_ratio < 0.035:
+                zone_scores[zone_name] = 0.0
+            else:
+                zone_scores[zone_name] = raw_ai_pct
 
         logger.info(
-            "[%s:perimeter_batch] raw=%s lap_var=%s weighted=%s",
+            "[%s:perimeter_batch] raw=%s lap_var=%s edge_ratio=%s filtered=%s",
             tag,
             raw_zone_scores,
             border_lap_vars,
+            border_edge_ratios,
             zone_scores,
         )
         return zone_scores
@@ -1256,9 +1267,27 @@ class DeepfakeDetector:
             ry_side = max(0, cy - side_r // 2)
             bg_crops["right_square"] = rgb.crop((w - side_r, ry_side, w, ry_side + side_r))
 
+        face_crop_gray = cv2.cvtColor(np.asarray(boundary_face_crop, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+        face_lap_sharpness = round(float(cv2.Laplacian(face_crop_gray, cv2.CV_64F).var()), 2)
+        face_min_px = int(min(fw, fh))
+        face_area_ratio = round((fw * fh) / float(max(1, w * h)), 5)
+        is_small_or_distant_face = (not face_detected) or (face_min_px < 120) or (face_area_ratio < 0.045)
+        if not face_detected:
+            face_weight = 0.25
+        elif is_small_or_distant_face:
+            face_weight = round(max(0.20, min(1.0, (face_min_px - 40.0) / 80.0)), 3)
+        else:
+            face_weight = 1.0
+
         return {
             "face_detected": face_detected,
             "face_box": (fx, fy, fx + fw, fy + fh),
+            "face_box_px": [fx, fy, fx + fw, fy + fh] if face_detected else None,
+            "face_min_px": face_min_px if face_detected else 0,
+            "face_area_ratio": face_area_ratio if face_detected else 0.0,
+            "face_lap_sharpness": face_lap_sharpness,
+            "is_small_or_distant_face": is_small_or_distant_face,
+            "face_weight": face_weight,
             "inner_face_roi_box": (ix0, iy0, ix1, iy1),
             "face_roi_box": (rx0, ry0, rx1, ry1),
             "inner_face_crop": inner_face_crop,
@@ -1295,15 +1324,14 @@ class DeepfakeDetector:
             unanimous_avg = (cons_scores[0] + cons_scores[1] + cons_scores[2]) / 3.0
 
             if raiw_positive:
-                frame_score = max(res["fused"], 0.45 * raiw_prob + 0.55 * max_cons, 70.0)
-            elif second_cons >= 68.0 or unanimous_avg >= 70.0:
-                frame_score = max(70.0, 0.60 * max_cons + 0.40 * second_cons)
-            elif second_cons > 62.0:
-                frame_score = min(68.0, max(45.0, 45.0 + (second_cons - 62.0) * 1.5))
+                frame_score = max(res["fused"], 0.45 * raiw_prob + 0.55 * max_cons, 72.0)
+            elif second_cons >= 68.0 or unanimous_avg >= 72.0:
+                frame_score = max(72.0, 0.60 * max_cons + 0.40 * second_cons)
+            elif second_cons >= 52.0:
+                frame_score = min(58.0, max(42.0, 42.0 + (second_cons - 52.0) * 0.8))
             else:
-                # Real frame protection: ignore isolated single-detector spike (< 35%).
                 low_two = (cons_scores[1] + cons_scores[2]) * 0.5
-                frame_score = min(34.5, low_two)
+                frame_score = min(35.5, low_two)
 
             results.append(
                 {
@@ -1451,18 +1479,26 @@ class DeepfakeDetector:
         face_vit_df_cal = _recenter_score(face_vit_df, baseline=28.0, base_floor=10.0)
         face_df_weighted = round(0.65 * face_df_siglip + 0.35 * face_vit_df_cal, 2)
 
-        # Require genuine multi-signal consensus before confirming Face-Swap Deepfake on OEM camera photos,
-        # while ensuring EXIF-less dataset/web deepfakes (no Make/Model EXIF) are never suppressed.
+        face_min_px = int(regions.get("face_min_px", 0))
+        face_area_ratio = float(regions.get("face_area_ratio", 0.0))
+        is_small_or_distant_face = bool(regions.get("is_small_or_distant_face", False))
+        face_weight = float(regions.get("face_weight", 1.0))
+
+        # Require genuine multi-signal consensus before confirming Face-Swap Deepfake;
+        # small/distant faces (< 120px or < 4.5% area) cannot confirm face-swap alone.
         deepfake_two_model_agree = (
-            face_df_siglip >= (75.0 + exif_shift)
+            (not is_small_or_distant_face)
+            and face_df_siglip >= (75.0 + exif_shift)
             and face_vit_df >= (55.0 + exif_shift)
         )
         single_model_seam_corroborated = (
-            (face_df_siglip >= (85.0 + exif_shift) or face_vit_df >= (85.0 + exif_shift))
+            (not is_small_or_distant_face)
+            and (face_df_siglip >= (85.0 + exif_shift) or face_vit_df >= (85.0 + exif_shift))
             and (boundary_ela_seam or raiw_positive)
         )
         exifless_face_deepfake = (
-            (not oem_exif_intact)
+            (not is_small_or_distant_face)
+            and (not oem_exif_intact)
             and (face_df_siglip >= 75.0 or global_df_siglip >= 80.0)
             and (
                 face_vit_df >= 45.0
@@ -1491,6 +1527,9 @@ class DeepfakeDetector:
         else:
             face_df_specialist = face_df_weighted
             face_synthetic_score = round(0.55 * face_inner_res["fused"] + 0.45 * face_res["fused"], 2)
+
+        weighted_face_siglip = round(face_df_siglip * face_weight, 2) if is_small_or_distant_face else face_df_siglip
+        weighted_face_score = round(face_synthetic_score * face_weight, 2) if is_small_or_distant_face else face_synthetic_score
         global_synthetic_score = global_res["fused"]
 
         provenance_override = bool(provenance.get("provenance_ai_detected"))
@@ -1541,6 +1580,10 @@ class DeepfakeDetector:
         weighted_bg_scores: list[float] = []
         bg_lap_values: list[float] = []
 
+        ignored_low_texture_strips: list[str] = list(
+            perimeter_forensics.get("ignored_low_texture_strips") or []
+        )
+
         if stage2_skipped:
             if unanimous_full_frame_ai or stage1_full_ai_dual:
                 baseline_border = round(global_res["p_ai"], 2)
@@ -1569,22 +1612,33 @@ class DeepfakeDetector:
             all_borders_under_15 = all(s < 15.0 for s in border_ai_list)
             sorted_borders = sorted(border_ai_list, reverse=True)
             perimeter_ai_score = round((sorted_borders[0] + sorted_borders[1]) * 0.5, 2)
-            borders_ge_62 = sum(1 for s in border_ai_list if s >= 62.0)
+            textured_strips_ge_80 = 0
             ela_seam_corroborated = False
             seam_elevated = False
+            background_ensemble = raw_background_score
         else:
             perimeter_zones = self._infer_perimeter_zones_batched(rgb, tag=label)
+
+            def _score_bg_crop(bg_name: str, bg_crop_pil: Image.Image, bg_res: dict[str, Any]) -> None:
+                crop_gray_u8 = cv2.cvtColor(np.asarray(bg_crop_pil, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+                c_lap_var = float(cv2.Laplacian(crop_gray_u8, cv2.CV_64F).var())
+                c_edges = cv2.Canny(crop_gray_u8, 60, 150)
+                c_edge_ratio = float(np.count_nonzero(c_edges)) / float(max(1, c_edges.size))
+                is_flat_bg = (c_lap_var < 85.0) or (c_edge_ratio < 0.035)
+                weighted_bg = 0.0 if is_flat_bg else round(bg_res["fused"], 2)
+                bg_res["laplacian_var"] = round(c_lap_var, 2)
+                bg_res["edge_ratio"] = round(c_edge_ratio, 4)
+                bg_res["is_low_texture"] = is_flat_bg
+                bg_res["weighted_bg_score"] = weighted_bg
+                bg_results[bg_name] = bg_res
+                bg_lap_values.append(bg_res["laplacian_std"])
+                if not is_flat_bg:
+                    weighted_bg_scores.append(weighted_bg)
 
             if "_infer_region" in self.__dict__:
                 for bg_name, bg_img in regions["bg_crops"].items():
                     bg_res = self._infer_region(bg_img, tag=f"{label}:bg_{bg_name}")
-                    tex_weight = min(1.0, max(0.35, bg_res["laplacian_std"] / 5.0))
-                    weighted_bg = round(bg_res["fused"] * tex_weight, 2)
-                    bg_res["texture_weight"] = round(tex_weight, 2)
-                    bg_res["weighted_bg_score"] = weighted_bg
-                    bg_results[bg_name] = bg_res
-                    bg_lap_values.append(bg_res["laplacian_std"])
-                    weighted_bg_scores.append(weighted_bg)
+                    _score_bg_crop(bg_name, bg_img, bg_res)
             else:
                 bg_entries = list(regions["bg_crops"].items())
                 bg_items = [
@@ -1592,16 +1646,9 @@ class DeepfakeDetector:
                     for bg_name, bg_img in bg_entries
                 ]
                 batched_bg_res = self._infer_regions_batched(bg_items, chunk_size=8)
-                for (bg_name, _), bg_res in zip(bg_entries, batched_bg_res):
-                    tex_weight = min(1.0, max(0.35, bg_res["laplacian_std"] / 5.0))
-                    weighted_bg = round(bg_res["fused"] * tex_weight, 2)
-                    bg_res["texture_weight"] = round(tex_weight, 2)
-                    bg_res["weighted_bg_score"] = weighted_bg
-                    bg_results[bg_name] = bg_res
-                    bg_lap_values.append(bg_res["laplacian_std"])
-                    weighted_bg_scores.append(weighted_bg)
+                for (bg_name, bg_img), bg_res in zip(bg_entries, batched_bg_res):
+                    _score_bg_crop(bg_name, bg_img, bg_res)
 
-            mean_bg_lap = sum(bg_lap_values) / len(bg_lap_values) if bg_lap_values else 0.0
             sorted_bg = sorted(weighted_bg_scores, reverse=True)
             background_ensemble = (
                 (sorted_bg[0] + sorted_bg[1]) * 0.5
@@ -1610,46 +1657,40 @@ class DeepfakeDetector:
             )
 
             center_subject_score = perimeter_zones["center_subject"]
-            border_ai_list = [
-                perimeter_zones["left_border"],
-                perimeter_zones["right_border"],
-                perimeter_zones["top_border"],
-                perimeter_zones["bottom_border"],
+            for strip_name in ("left_border", "right_border", "top_border", "bottom_border"):
+                if perimeter_zones.get(strip_name, 0.0) == 0.0 and strip_name not in ignored_low_texture_strips:
+                    # Only record as low texture if perimeter_forensics or batch filter flagged it
+                    if strip_name in (perimeter_forensics.get("ignored_low_texture_strips") or []):
+                        ignored_low_texture_strips.append(strip_name)
+                if strip_name in ignored_low_texture_strips:
+                    perimeter_zones[strip_name] = 0.0
+
+            textured_border_scores = [
+                perimeter_zones[k]
+                for k in ("left_border", "right_border", "top_border", "bottom_border")
+                if k not in ignored_low_texture_strips
             ]
-            all_borders_under_15 = all(s < 15.0 for s in border_ai_list)
-            sorted_borders = sorted(border_ai_list, reverse=True)
-            perimeter_ai_score = round((sorted_borders[0] + sorted_borders[1]) * 0.5, 2)
-            borders_ge_62 = sum(1 for s in border_ai_list if s >= 62.0)
+            textured_strips_ge_80 = sum(1 for s in textured_border_scores if s >= 80.0)
+            all_borders_under_15 = all(s < 15.0 for s in textured_border_scores)
+            sorted_borders = sorted(textured_border_scores or [0.0, 0.0], reverse=True)
+            perimeter_ai_score = round(
+                (sorted_borders[0] + sorted_borders[1]) * 0.5 if len(sorted_borders) >= 2 else sorted_borders[0],
+                2,
+            )
 
             ela_seam_corroborated = (
                 norm_ela_seam
                 or boundary_ela_seam
-                or (outpaint_seam_score >= 32.0 and not (oem_exif_intact and not raiw_positive))
-            ) and not (all_borders_under_15 and boundary_ela_uniform and outpaint_seam_score < 28.0)
-            seam_elevated = (
-                (outpaint_seam_score >= 28.0 and not (all_borders_under_15 and boundary_ela_uniform))
-                or ela_seam_corroborated
-            )
+                or (outpaint_seam_score >= 34.0 and not (oem_exif_intact and not raiw_positive))
+            ) and (len(ignored_low_texture_strips) < 4)
+            seam_elevated = (outpaint_seam_score >= 34.0 and len(ignored_low_texture_strips) < 4) or ela_seam_corroborated
 
-            context_ai_bg_signal = (
-                regions["face_detected"]
-                and face_df_specialist < 35.0
-                and (global_res["p_ai"] >= 65.0 or raiw_prob >= 65.0)
-                and mean_bg_lap >= 3.5
-                and ela_seam_corroborated
-            )
-            surround_signal = 0.50 * global_res["p_ai"] + 0.50 * raiw_prob
             bg_with_perimeter = (
                 0.55 * background_ensemble + 0.45 * perimeter_ai_score
                 if seam_elevated
                 else background_ensemble
             )
-            bg_with_context = (
-                0.40 * background_ensemble + 0.60 * surround_signal
-                if context_ai_bg_signal
-                else background_ensemble
-            )
-            raw_background_score = round(max(background_ensemble, bg_with_perimeter, bg_with_context), 2)
+            raw_background_score = round(max(background_ensemble, bg_with_perimeter), 2)
 
         # Four independent detector signals: raiw-source-classify + 3 HuggingFace models
         image_ai_peak = max(global_res["p_ai"], face_inner_res["p_ai"], face_res["p_ai"])
@@ -1669,7 +1710,7 @@ class DeepfakeDetector:
         # OR strong 3-way consensus across all 3 HF models, OR unanimous full-frame AI.
         full_ai_consensus = (
             unanimous_full_frame_ai
-            or (raiw_prob >= hf_consensus_bar and hf_ge_65 >= 1)
+            or raiw_positive
             or (hf_global_ge_65 == 3)
         )
 
@@ -1691,7 +1732,7 @@ class DeepfakeDetector:
         if unanimous_full_frame_ai or raiw_positive or global_res["p_ai"] >= 75.0 or (not oem_exif_intact):
             dampen_factor = 1.0
             dampened_global = global_synthetic_score
-            dampened_face = face_synthetic_score
+            dampened_face = weighted_face_score
             dampened_bg = raw_background_score
         elif real_camera_consistency_guard:
             dampen_factor = 0.25 + 0.15 * (raiw_prob / 35.0)
@@ -1699,7 +1740,7 @@ class DeepfakeDetector:
                 min(global_synthetic_score, (0.60 * global_synthetic_score + 0.40 * raiw_prob) * dampen_factor),
                 2,
             )
-            dampened_face = round(face_synthetic_score * dampen_factor, 2)
+            dampened_face = round(weighted_face_score * dampen_factor, 2)
             dampened_bg = round(raw_background_score * dampen_factor, 2)
         elif oem_exif_intact and (not raiw_positive) and hf_ge_65 < 2 and not face_deepfake_confirmed:
             dampen_factor = (0.35 + 0.30 * (raiw_prob / 35.0)) * 0.88
@@ -1707,7 +1748,7 @@ class DeepfakeDetector:
                 min(global_synthetic_score, (0.60 * global_synthetic_score + 0.40 * raiw_prob) * dampen_factor),
                 2,
             )
-            dampened_face = round(face_synthetic_score * dampen_factor, 2)
+            dampened_face = round(weighted_face_score * dampen_factor, 2)
             dampened_bg = round(
                 raw_background_score * (dampen_factor if not seam_elevated else 0.85),
                 2,
@@ -1717,313 +1758,157 @@ class DeepfakeDetector:
             # keep tight-face deepfake score un-dampened while preserving authentic background calibration.
             dampen_factor = 1.0
             dampened_global = global_synthetic_score
-            dampened_face = face_synthetic_score
+            dampened_face = weighted_face_score
             bg_dampen = 0.35 + 0.30 * (raiw_prob / 35.0)
             dampened_bg = round(raw_background_score * (bg_dampen if not seam_elevated else 0.85), 2)
         else:
             dampen_factor = 1.0
             dampened_global = global_synthetic_score
-            dampened_face = face_synthetic_score
+            dampened_face = weighted_face_score
             dampened_bg = raw_background_score
 
         background_synthetic_score = dampened_bg
         effective_face_score = dampened_face
         effective_global_score = dampened_global
 
-        # Guard genuine low-light indoor smartphone photos/videos from outer background blur drift
-        # ONLY when no primary detector flagged the image and raiw did not detect AI.
-        low_light_authentic_guard = (
-            real_camera_consistency_guard
-            or (
-                (not raiw_positive)
-                and global_res["p_ai"] < 28.0
-                and max(global_res["p_df"], face_df_siglip) < 55.0
-                and effective_face_score < 25.0
-                and not seam_elevated
-            )
-        )
-
-        # Dedicated Face-Swap / Facial Deepfake detection check (priority BEFORE outpainting;
-        # requires multi-signal consensus, never raw single-model SigLIP alone).
-        face_swap_detected = (
-            (not real_camera_consistency_guard)
-            and regions["face_detected"]
-            and face_deepfake_confirmed
-            and (effective_face_score >= 70.0)
-            and global_res["p_ai"] < 45.0
-        )
-
-        deepfake_siglip = round(max(global_res["p_df"], face_df_siglip), 2)
-        h_img, w_img = arr.shape[:2]
-        fx0, fy0, fx1, fy1 = regions["face_box"]
-        face_area_ratio = ((fx1 - fx0) * (fy1 - fy0)) / float(max(1, w_img * h_img))
-        is_tight_headshot = (
-            regions["face_detected"]
-            and (
-                face_area_ratio >= 0.14
-                or max((fx1 - fx0) / float(max(1, w_img)), (fy1 - fy0) / float(max(1, h_img))) >= 0.36
-            )
-            and (max(w_img, h_img) / float(max(1, min(w_img, h_img))) <= 1.30)
-        )
-        border_grads = [
-            float(b.get("grad_mean", 0.0)) for b in perimeter_forensics.get("borders", {}).values()
-        ]
-        mean_border_grad = (sum(border_grads) / len(border_grads)) if border_grads else 0.0
-        low_texture_blurred_edges = mean_border_grad < 11.0 or (
-            bool(bg_lap_values) and (sum(bg_lap_values) / len(bg_lap_values)) < 4.5
-        )
-        bokeh_portrait_shield = (
-            is_tight_headshot
-            and low_texture_blurred_edges
-            and (effective_face_score < 35.0)
-            and (deepfake_siglip < 35.0)
-            and (not raiw_positive)
-        )
-
-        max_ela_diff = float(perimeter_forensics.get("max_ela_mean_diff", 0.0))
-        genuine_border_discontinuity = (
-            outpaint_seam_score >= 34.0
-            and (norm_ela_seam or boundary_ela_seam or max_ela_diff >= 0.45 or raiw_positive)
-        )
-
-        # Partial-edit patterns (outpainting / BG replace / re-encoded composite) with blurred-headshot shield
-        pattern_outpaint = (
-            not face_swap_detected
-            and not real_camera_consistency_guard
-            and not bokeh_portrait_shield
-            and not (oem_exif_intact and not raiw_positive and not seam_elevated)
-            and borders_ge_62 >= 2
-            and (perimeter_ai_score - center_subject_score >= 15.0)
-            and genuine_border_discontinuity
-        )
-        pattern_bg_replace = (
-            not low_light_authentic_guard
-            and not (bokeh_portrait_shield and not boundary_ela_seam)
-            and background_synthetic_score >= 68.0
-            and (background_synthetic_score - effective_face_score) >= 32.0
-            and (raiw_positive or ela_seam_corroborated)
-        )
-        pattern_hybrid_partial = (
-            not low_light_authentic_guard
-            and not bokeh_portrait_shield
-            and effective_face_score >= 42.0
-            and background_synthetic_score >= 58.0
-            and (perimeter_ai_score >= 60.0 or seam_elevated)
-        )
-        pattern_legacy_bg_seam = (
-            not low_light_authentic_guard
-            and not bokeh_portrait_shield
-            and regions["face_detected"]
-            and effective_face_score < 45.0
-            and background_synthetic_score >= 48.0
-            and ela_seam_corroborated
-        )
-        pattern_face_swap = (
-            not real_camera_consistency_guard
-            and not (
-                oem_exif_intact
-                and (not raiw_positive)
-                and not ela_seam_corroborated
-                and not deepfake_two_model_agree
-            )
-            and regions["face_detected"]
-            and face_df_specialist >= 58.0
-            and (
-                deepfake_two_model_agree
-                or ela_seam_corroborated
-                or raiw_positive
-                or face_vit_df >= 45.0
-            )
-            and background_synthetic_score < 45.0
-            and (face_df_specialist - background_synthetic_score) >= 20.0
-        )
-
-        # High-precision consensus scoring (missing EXIF alone never penalizes or inflates score)
+        # v2.4.0 Calibrated Signals & Strict Texture/Resolution Guards
         full_image_ai = round(global_res["p_ai"], 2)
+        deepfake_siglip = round(max(global_res["p_df"], weighted_face_siglip), 2)
         ai_vs_df_synthetic = round(global_res["p_vit_combined"], 2)
         vit_consensus = round(global_res["p_vit_recentered"], 2)
-        consensus_sorted = sorted([full_image_ai, deepfake_siglip, vit_consensus], reverse=True)
-        max_cons = consensus_sorted[0]
-        second_cons = consensus_sorted[1]
         face_ai = round(effective_face_score, 2)
-        border_ai = round(max(background_synthetic_score, perimeter_ai_score), 2)
-
-        two_detectors_ge_68 = second_cons >= 68.0
-        two_detectors_gt_62 = second_cons > 62.0
-        real_portrait_protection = (
-            (face_ai < 35.0)
-            and (border_ai < 45.0)
-            and (not raiw_positive)
-            and (not two_detectors_gt_62)
+        border_ai = round(
+            max(
+                [0.0]
+                + [
+                    perimeter_zones[k]
+                    for k in ("left_border", "right_border", "top_border", "bottom_border")
+                    if k not in ignored_low_texture_strips
+                ]
+                + ([background_ensemble] if len(ignored_low_texture_strips) < 4 else [])
+            ),
+            2,
         )
 
-        # Likely AI-Generated (>= 70%): >=2 detectors >= 68%, OR raiw positive, OR verified face_ai >= 72%
-        multi_model_ai_likely = (
-            two_detectors_ge_68
-            or raiw_positive
-            or (face_ai >= 72.0 and face_deepfake_confirmed)
+        border_ela_delta = float(perimeter_forensics.get("max_ela_mean_diff", 0.0))
+        classical_seam_confirmed = (
+            outpaint_seam_score >= 34.0
+            and (norm_ela_seam or boundary_ela_seam or border_ela_delta >= 0.45)
         )
+        textured_bg_anomaly = (textured_strips_ge_80 >= 2) and classical_seam_confirmed
 
-        # Suspicious / Needs Review (45%-68%): ONLY when face_ai >= 48%, OR border_ai >= 65% with real discontinuity,
-        # OR at least TWO independent whole-image detectors BOTH exceed 62%.
-        borderline_needs_review = (
-            (not multi_model_ai_likely)
-            and (not real_portrait_protection)
-            and (
-                (face_ai >= 48.0)
-                or (border_ai >= 65.0 and genuine_border_discontinuity and not bokeh_portrait_shield)
-                or two_detectors_gt_62
-            )
-        )
-        single_detector_disagreement = (
-            (not raiw_positive)
-            and (not two_detectors_gt_62)
-            and (face_ai < 35.0 or deepfake_siglip < 35.0)
-        )
+        whole_sorted = sorted([full_image_ai, global_res["p_df"], vit_consensus], reverse=True)
+        primary_sorted = sorted([full_image_ai, deepfake_siglip, vit_consensus], reverse=True)
+        two_whole_ge_70 = whole_sorted[1] >= 70.0
+        two_primary_ge_68 = (whole_sorted[1] >= 70.0) if is_small_or_distant_face else (primary_sorted[1] >= 68.0)
 
-        modern_diffusion_full = (
+        crisp_closeup_deepfake = (
             regions["face_detected"]
-            and face_res["p_ai"] >= 68.0
-            and global_res["p_ai"] >= 72.0
-            and not (pattern_outpaint and (perimeter_ai_score - center_subject_score >= 15.0))
-        )
-        full_scene_evidence = (
-            (effective_face_score >= 58.0 and background_synthetic_score >= 55.0 and effective_global_score >= 58.0)
-            or (effective_global_score >= 68.0 and effective_face_score >= 55.0)
-            or (raiw_prob >= 75.0 and effective_global_score >= 50.0 and (effective_face_score >= 55.0 or background_synthetic_score >= 55.0))
-            or modern_diffusion_full
-            or (not regions["face_detected"] and global_res["p_ai"] >= 72.0 and not pattern_outpaint)
+            and (face_min_px >= 140)
+            and (not real_camera_consistency_guard)
+            and (face_ai >= 78.0)
+            and (deepfake_two_model_agree or boundary_ela_seam or exifless_face_deepfake or face_vit_df >= 45.0)
         )
 
-        # Calibrated 40% / 70% Verdict Logic without hardcoded threshold floors
+        # Partial AI-Edited (50%-69%) strict triggers
+        strict_partial_bg = (face_ai < 40.0) and textured_bg_anomaly
+        strict_partial_faceswap = (
+            regions["face_detected"]
+            and (face_min_px >= 120)
+            and (not real_camera_consistency_guard)
+            and ((face_ai - border_ai) >= 45.0)
+            and (deepfake_two_model_agree or boundary_ela_seam or face_vit_df >= 45.0)
+        )
+
+        # Likely AI-Generated (>= 72%): raiw match, >=2 primary >=68% (whole >=70% for tiny faces), or crisp face >=78%
+        multi_model_ai_likely = raiw_positive or two_primary_ge_68 or crisp_closeup_deepfake
+
+        # Suspicious / Needs Review (42%-58%): >=2 independent signals >= 52%
+        independent_signals = [full_image_ai, deepfake_siglip, vit_consensus]
+        if (not is_small_or_distant_face) and (deepfake_siglip < 52.0):
+            independent_signals.append(face_ai)
+        signals_ge_52 = sum(1 for s in independent_signals if s >= 52.0)
+        suspicious_needs_review = (not multi_model_ai_likely) and (signals_ge_52 >= 2)
+
+        # Verdict Cascade (Provenance -> Strict Partial -> Likely AI >=72% -> Suspicious 42-58% -> Likely Authentic <36%)
         if provenance_override and provenance_scope == "composite_ai":
             verdict = "Partially Manipulated / AI-Edited"
             manipulation_type = f"Composite AI Provenance ({provenance.get('source_tool') or 'C2PA'})"
             natural_comp = 0.45 * background_synthetic_score + 0.35 * global_synthetic_score + 0.20 * raiw_prob
-            synthetic_probability = round(min(69.5, natural_comp), 2)
+            synthetic_probability = round(min(69.0, max(50.0, natural_comp)), 2)
         elif provenance_override:
             verdict = "Manipulated / Fully AI-Generated"
             manipulation_type = f"Verified AI Provenance ({provenance.get('source_tool') or 'C2PA'})"
             synthetic_probability = round(
-                max(95.0, 0.4 * global_synthetic_score + 0.3 * face_synthetic_score + 0.3 * raiw_prob),
+                max(95.0, 0.4 * global_synthetic_score + 0.3 * weighted_face_score + 0.3 * raiw_prob),
                 2,
             )
-        elif unanimous_full_frame_ai:
-            verdict = "Manipulated / Fully AI-Generated"
-            manipulation_type = "Full-Frame AI Generation"
-            siglip_effective = max(global_res["p_df"], siglip_full_or_face)
-            vit_effective = max(global_res["p_vit_combined"], image_vit_peak)
-            weighted_unanimous = (
-                0.45 * global_res["p_ai"]
-                + 0.40 * siglip_effective
-                + 0.15 * vit_effective
-            )
-            if global_res["p_ai"] >= 95.0 and siglip_effective >= 95.0:
-                weighted_unanimous = max(88.0, weighted_unanimous)
-            synthetic_probability = round(min(98.5, max(75.0, weighted_unanimous)), 2)
-        elif face_swap_detected:
-            verdict = "Manipulated / Deepfake Detected"
-            manipulation_type = "Face-Swap Deepfake (Face Manipulated)"
-            face_swap_signal = max(effective_face_score, face_df_siglip, global_df_siglip)
-            face_swap_support = 0.65 * face_swap_signal + 0.35 * max(
-                face_df_specialist, face_vit_df, effective_face_score
-            )
-            scaled_swap = max(
-                face_swap_support,
-                75.0 + max(0.0, (face_swap_signal - 70.0) / 30.0) * 23.0,
-            )
-            synthetic_probability = round(min(98.5, scaled_swap), 2)
-        elif full_ai_consensus and full_scene_evidence:
-            verdict = "Manipulated / Fully AI-Generated"
-            manipulation_type = "Full-Frame AI Generation"
-            top_agree = sorted([raiw_prob, image_ai_peak, image_df_peak, image_vit_peak], reverse=True)
-            natural_full = (
-                0.45 * top_agree[0]
-                + 0.35 * top_agree[1]
-                + 0.20 * max(background_synthetic_score, face_synthetic_score, top_agree[2])
-            )
-            # Without a third corroborating detector, keep score proportional rather than jumping near 99%.
-            if hf_ge_65 < 2 and raiw_prob < 80.0:
-                natural_full = min(natural_full, 82.0)
-            synthetic_probability = round(min(98.5, natural_full), 2)
-            # If the un-floored weighted score stayed under 70% despite consensus, keep label consistent with score.
-            if synthetic_probability < 70.0:
-                verdict = "Partially Manipulated / AI-Edited"
-                manipulation_type = "Borderline Multi-Signal AI Synthesis"
-        elif (
-            (pattern_outpaint or pattern_bg_replace or pattern_hybrid_partial or pattern_legacy_bg_seam or pattern_face_swap)
-            and (not real_portrait_protection)
-            and not (two_detectors_ge_68 and not (pattern_bg_replace or pattern_outpaint))
-        ):
+        elif strict_partial_bg:
             verdict = "Partially Manipulated / AI-Edited"
-            if pattern_outpaint and effective_face_score < 45.0:
-                manipulation_type = "AI Frame Extension / Outpainting"
-            elif pattern_bg_replace or pattern_legacy_bg_seam:
-                manipulation_type = "AI Background Replacement (Face Preserved)"
-            elif pattern_hybrid_partial or pattern_outpaint:
-                manipulation_type = (
-                    "AI Frame Extension / Outpainting"
-                    if borders_ge_62 >= 2 and (perimeter_ai_score - center_subject_score >= 15.0)
-                    else "AI Background / Frame Edit (Subject Re-encoded)"
-                )
-            else:
-                manipulation_type = "Facial Manipulation / Swap"
-
-            dominant = max(perimeter_ai_score, background_synthetic_score, effective_face_score)
-            surround = max(global_synthetic_score, raiw_prob if raiw_positive else 0.0)
-            natural_partial = 0.50 * dominant + 0.25 * surround + 0.25 * min(100.0, outpaint_seam_score + 20.0)
-            # Keep partial edits below the 70% full-AI threshold so verdict and bar align.
-            synthetic_probability = round(min(69.5, natural_partial), 2)
-        elif multi_model_ai_likely:
-            verdict = "Manipulated / Fully AI-Generated"
             manipulation_type = (
-                f"Synthetic Pipeline Detected ({raiw_label_str})"
-                if raiw_positive and max_cons < 65.0
-                else ("GAN / Neural Portrait Synthesis" if deepfake_siglip >= 65.0 and full_image_ai < 55.0 else "Full-Frame AI Generation")
+                "AI Frame Extension / Outpainting"
+                if (perimeter_ai_score - center_subject_score >= 15.0)
+                else "AI Background Replacement (Face Preserved)"
             )
+            dominant = max(perimeter_ai_score, border_ai, background_synthetic_score)
+            natural_partial = 0.55 * dominant + 0.25 * global_synthetic_score + 0.20 * min(100.0, outpaint_seam_score + 20.0)
+            synthetic_probability = round(min(69.0, max(50.0, natural_partial)), 2)
+        elif strict_partial_faceswap and not crisp_closeup_deepfake:
+            verdict = "Partially Manipulated / AI-Edited"
+            manipulation_type = "Facial Manipulation / Swap"
+            natural_swap = 0.65 * face_ai + 0.35 * max(face_df_specialist, face_vit_df)
+            synthetic_probability = round(min(69.0, max(50.0, natural_swap)), 2)
+        elif multi_model_ai_likely:
+            if crisp_closeup_deepfake and not (raiw_positive or two_whole_ge_70):
+                verdict = "Manipulated / Deepfake Detected"
+                manipulation_type = "Face-Swap Deepfake (Face Manipulated)"
+            else:
+                verdict = "Manipulated / Fully AI-Generated"
+                manipulation_type = (
+                    f"Synthetic Pipeline Detected ({raiw_label_str})"
+                    if raiw_positive and primary_sorted[0] < 68.0
+                    else "Full-Frame AI Generation"
+                )
             flagged_pool = sorted(
-                [s for s in (full_image_ai, deepfake_siglip, vit_consensus, raiw_prob if raiw_positive else 0.0) if s > 0.0],
+                [
+                    s
+                    for s in (
+                        full_image_ai,
+                        deepfake_siglip,
+                        vit_consensus,
+                        raiw_prob if raiw_positive else 0.0,
+                        face_ai if crisp_closeup_deepfake else 0.0,
+                    )
+                    if s > 0.0
+                ],
                 reverse=True,
             )
-            top_flag = flagged_pool[0] if flagged_pool else max_cons
-            sec_flag = flagged_pool[1] if len(flagged_pool) > 1 else second_cons
+            top_flag = flagged_pool[0] if flagged_pool else primary_sorted[0]
+            sec_flag = flagged_pool[1] if len(flagged_pool) > 1 else primary_sorted[1]
             weighted_flagged = 0.60 * top_flag + 0.40 * sec_flag
-            synthetic_probability = round(min(98.5, max(70.0, weighted_flagged)), 2)
-        elif borderline_needs_review:
+            synthetic_probability = round(min(98.5, max(72.0, weighted_flagged)), 2)
+        elif suspicious_needs_review:
             verdict = "Suspicious / Needs Review"
-            manipulation_type = (
-                "Facial Anomalies Detected"
-                if face_ai >= 48.0
-                else ("Outer Border Discontinuity" if border_ai >= 65.0 else "Borderline Multi-Detector Signal")
-            )
-            peak_trigger = max(
-                face_ai if face_ai >= 48.0 else 0.0,
-                border_ai if (border_ai >= 65.0 and genuine_border_discontinuity) else 0.0,
-                second_cons if two_detectors_gt_62 else 0.0,
-            )
-            borderline_score = 45.0 + min(23.0, max(0.0, (peak_trigger - 48.0) * 0.65))
-            synthetic_probability = round(min(68.0, max(45.0, borderline_score)), 2)
+            manipulation_type = "Moderate Multi-Signal Anomalies"
+            top_two = sorted(independent_signals, reverse=True)[:2]
+            avg_two = (top_two[0] + top_two[1]) * 0.5
+            scaled_susp = 42.0 + min(16.0, max(0.0, (avg_two - 52.0) * 0.65))
+            synthetic_probability = round(min(58.0, max(42.0, scaled_susp)), 2)
         else:
             verdict = "Authentic"
             manipulation_type = "None Detected"
-            subj = effective_face_score if regions["face_detected"] else effective_global_score
-            if real_portrait_protection or bokeh_portrait_shield or single_detector_disagreement:
-                background_synthetic_score = round(min(background_synthetic_score, 34.0), 2)
-                low_two_mean = (consensus_sorted[1] + consensus_sorted[2]) * 0.5
-                natural_authentic = (
-                    0.45 * min(subj, 32.0)
-                    + 0.35 * min(low_two_mean, 34.0)
-                    + 0.20 * min(background_synthetic_score, 32.0)
-                )
-            else:
-                natural_authentic = (
-                    0.40 * subj
-                    + 0.35 * effective_global_score
-                    + 0.25 * background_synthetic_score
-                )
-            # Keep protected real portraits strictly < 35%.
-            auth_cap = 34.5 if (real_portrait_protection or bokeh_portrait_shield) else 37.5
-            synthetic_probability = round(min(auth_cap, natural_authentic), 2)
+            # Exclude noisy isolated outlier / low-texture walls / tiny-face spikes so real selfies stay < 36%
+            low_two_mean = (primary_sorted[1] + primary_sorted[2]) * 0.5
+            safe_face = min(face_ai, 32.0) if (is_small_or_distant_face or face_ai < 48.0) else face_ai
+            safe_border = min(border_ai, 32.0) if not textured_bg_anomaly else border_ai
+            natural_authentic = (
+                0.40 * safe_face
+                + 0.40 * min(low_two_mean, 34.0)
+                + 0.20 * safe_border
+            )
+            if real_camera_consistency_guard:
+                natural_authentic = min(natural_authentic, 28.0)
+            synthetic_probability = round(min(35.5, max(0.0, natural_authentic)), 2)
 
         forensic_summary = build_forensic_summary(
             verdict=verdict,
@@ -2049,6 +1934,8 @@ class DeepfakeDetector:
             perimeter_score=perimeter_ai_score,
             provenance=provenance,
             face_deepfake_score=face_df_specialist,
+            face_min_px=face_min_px,
+            textured_bg_anomaly=textured_bg_anomaly,
         )
 
         audit_log = {
@@ -2140,6 +2027,12 @@ class DeepfakeDetector:
             "face_ai": face_ai,
             "border_ai": border_ai,
             "exif_status": exif_status,
+            "face_box_px": regions.get("face_box_px"),
+            "face_area_ratio": face_area_ratio,
+            "face_min_px": face_min_px,
+            "face_weight": face_weight,
+            "ignored_low_texture_strips": ignored_low_texture_strips,
+            "border_ela_delta": border_ela_delta,
         }
 
         result_payload = {

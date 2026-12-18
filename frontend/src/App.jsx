@@ -11,6 +11,8 @@ import {
 import AuthLanding from "./components/AuthLanding.jsx";
 import ReactiveButton from "./components/ReactiveButton.jsx";
 import LegalModal from "./components/LegalModal.jsx";
+import PrivacyPolicy from "./components/PrivacyPolicy.jsx";
+import ProfileModal from "./components/ProfileModal.jsx";
 import UploadPanel from "./components/UploadPanel.jsx";
 import VerdictCard from "./components/VerdictCard.jsx";
 import ImageCompareViewer from "./components/ImageCompareViewer.jsx";
@@ -43,11 +45,17 @@ export default function App() {
     resendVerification,
     refreshVerificationStatus,
     logout,
+    deleteAccount,
     handleUnauthorized,
   } = useAuth();
 
+  const [pathname, setPathname] = useState(() =>
+    typeof window !== "undefined" ? window.location.pathname || "/" : "/"
+  );
   const [originalUrl, setOriginalUrl] = useState(null);
   const [activeLegalDoc, setActiveLegalDoc] = useState(null);
+  const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [accountDeletedNotice, setAccountDeletedNotice] = useState(false);
   const [selectedFileName, setSelectedFileName] = useState("");
   const [mediaKind, setMediaKind] = useState("image");
   const [analysis, setAnalysis] = useState(null);
@@ -76,11 +84,31 @@ export default function App() {
   }, [handleUnauthorized]);
 
   useEffect(() => {
+    const onPopState = () => {
+      setPathname(window.location.pathname || "/");
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const navigateTo = useCallback((targetPath) => {
+    if (typeof window !== "undefined") {
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, "", targetPath);
+      }
+      setPathname(targetPath);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, []);
+
+  useEffect(() => {
     if (user) {
+      setAccountDeletedNotice(false);
       loadScanHistory();
     } else {
       setScanHistory([]);
       setIsHistoryOpen(false);
+      setIsProfileOpen(false);
     }
   }, [user, loadScanHistory]);
 
@@ -222,6 +250,10 @@ export default function App() {
     }
   };
 
+  if (pathname.replace(/\/+$/, "") === "/privacy") {
+    return <PrivacyPolicy onBack={() => navigateTo("/")} user={user} />;
+  }
+
   if (authLoading) {
     return (
       <div className="bg-cyber-grid flex min-h-screen items-center justify-center px-4 text-[var(--text-primary)]">
@@ -247,6 +279,12 @@ export default function App() {
         onCheckVerification={refreshVerificationStatus}
         onResendVerification={resendVerification}
         onSignOutPending={logout}
+        onNavigatePrivacy={() => navigateTo("/privacy")}
+        statusNotice={
+          accountDeletedNotice
+            ? "Your account and all associated scan records have been permanently deleted."
+            : ""
+        }
       />
     );
   }
@@ -321,10 +359,24 @@ export default function App() {
               <span className="md:hidden">PDF</span>
             </ReactiveButton>
 
-            <div className="flex items-center gap-2 whitespace-nowrap rounded-full border border-[var(--border-subtle)] bg-[var(--bg-base)] px-3 py-1.5 text-xs text-[var(--text-primary)]">
-              <UserCheck className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+            <button
+              type="button"
+              onClick={() => setIsProfileOpen(true)}
+              title="Open Account Profile & Settings"
+              className="flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-full border border-[var(--border-subtle)] bg-[var(--bg-base)] px-3 py-1.5 text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-active)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              {user.photo_url ? (
+                <img
+                  src={user.photo_url}
+                  alt={user.full_name}
+                  referrerPolicy="no-referrer"
+                  className="h-4 w-4 shrink-0 rounded-full object-cover"
+                />
+              ) : (
+                <UserCheck className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+              )}
               <span className="max-w-[120px] truncate">{user.full_name}</span>
-            </div>
+            </button>
 
             <button
               type="button"
@@ -419,13 +471,16 @@ export default function App() {
             >
               Terms of Service
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveLegalDoc("privacy")}
+            <a
+              href="/privacy"
+              onClick={(event) => {
+                event.preventDefault();
+                navigateTo("/privacy");
+              }}
               className="cursor-pointer transition-colors hover:text-[var(--accent-primary)]"
             >
               Privacy Policy
-            </button>
+            </a>
             <button
               type="button"
               onClick={() => setActiveLegalDoc("cookies")}
@@ -444,6 +499,21 @@ export default function App() {
         isLoading={isHistoryLoading}
         onRefresh={loadScanHistory}
         onDelete={handleDeleteScan}
+      />
+
+      <ProfileModal
+        isOpen={isProfileOpen}
+        user={user}
+        onClose={() => setIsProfileOpen(false)}
+        onOpenHistory={() => setIsHistoryOpen(true)}
+        onNavigatePrivacy={() => navigateTo("/privacy")}
+        onSignOut={logout}
+        onDeleteAccount={deleteAccount}
+        onUnauthorized={handleUnauthorized}
+        onAccountDeleted={() => {
+          setIsProfileOpen(false);
+          setAccountDeletedNotice(true);
+        }}
       />
 
       <LegalModal activeDoc={activeLegalDoc} onClose={() => setActiveLegalDoc(null)} />

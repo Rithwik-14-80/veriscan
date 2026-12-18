@@ -281,9 +281,11 @@ def compute_perimeter_forensics(
     image_rgb = downscale_rgb_for_analysis(image_rgb, max_side=1024)
     h, w = image_rgb.shape[:2]
     gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gray_u8 = np.clip(gray, 0, 255).astype(np.uint8)
+    canny_edges = cv2.Canny(gray_u8, 60, 150)
 
     # SRM-style high-pass residual highlights subtle generative smoothing / synthetic grain shifts.
-    residual = cv2.Laplacian(gray, cv2.CV_32F)
+    residual = cv2.Laplacian(gray_u8, cv2.CV_64F)
     # Local edge/texture gradient magnitude prevents plain painted walls vs. patterned
     # clothing from causing false-positive raw ELA contrast alerts.
     grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
@@ -325,8 +327,19 @@ def compute_perimeter_forensics(
     c_grad_mean = max(4.0, float(np.mean(center_grad)))
     c_ela_norm = c_ela_mean / c_grad_mean
 
-    border_diffs: dict[str, dict[str, float]] = {}
+    border_diffs: dict[str, dict[str, Any]] = {}
     seam_components: list[float] = []
+    ignored_low_texture_strips: list[str] = []
+
+    center_mask = np.zeros((h, w), dtype=bool)
+    center_mask[cy0:cy1, cx0:cx1] = True
+    outer_ring_mask = ~center_mask
+    if np.any(outer_ring_mask):
+        ring_lap_var = float(np.var(residual[outer_ring_mask]))
+        ring_edge_ratio = float(np.count_nonzero(canny_edges[outer_ring_mask])) / float(np.count_nonzero(outer_ring_mask))
+    else:
+        ring_lap_var = 0.0
+        ring_edge_ratio = 0.0
 
     for name, (x0, y0, x1, y1) in zones.items():
         if name == "center_subject":
@@ -334,7 +347,12 @@ def compute_perimeter_forensics(
         b_res = residual[y0:y1, x0:x1]
         b_ela = ela_map[y0:y1, x0:x1]
         b_grad = grad_mag[y0:y1, x0:x1]
+        b_edges = canny_edges[y0:y1, x0:x1]
         b_noise_var = float(np.var(b_res)) if b_res.size else c_noise_var
+        b_edge_ratio = float(np.count_nonzero(b_edges)) / float(max(1, b_edges.size))
+        is_low_texture = (b_noise_var < 85.0) or (b_edge_ratio < 0.035)
+        if is_low_texture:
+            ignored_low_texture_strips.append(name)
         b_ela_mean = float(np.mean(b_ela)) if b_ela.size else c_ela_mean
         b_ela_var = float(np.var(b_ela)) if b_ela.size else c_ela_var
         b_grad_mean = max(4.0, float(np.mean(b_grad))) if b_grad.size else c_grad_mean
@@ -346,7 +364,7 @@ def compute_perimeter_forensics(
         ela_var_ratio = max(b_ela_var, c_ela_var) / max(min(b_ela_var, c_ela_var), 0.15)
 
         # Combine gradient-normalized ELA discrepancy with noise floor ratio;
-        # flat low-texture borders (e.g., plain painted walls) do not inflate raw ELA difference.
+        # flat low-texture borders (e.g., walls, ceilings, bokeh) never count as real seam evidence.
         noise_term = min(40.0, max(0.0, (noise_var_ratio - 1.45) * 14.0))
         norm_ela_term = min(45.0, max(0.0, (norm_ela_diff - 0.03) * 260.0))
         textured_raw_bonus = (
@@ -356,11 +374,16 @@ def compute_perimeter_forensics(
         )
         ela_var_bonus = min(15.0, max(0.0, (ela_var_ratio - 1.75) * 8.0))
         ela_term = min(60.0, norm_ela_term + textured_raw_bonus + ela_var_bonus)
-        zone_seam = round(min(100.0, noise_term + ela_term), 2)
-        seam_components.append(zone_seam)
+        raw_zone_seam = round(min(100.0, noise_term + ela_term), 2)
+        zone_seam = 0.0 if is_low_texture else raw_zone_seam
+        if not is_low_texture:
+            seam_components.append(zone_seam)
 
         border_diffs[name] = {
             "noise_var": round(b_noise_var, 2),
+            "laplacian_var": round(b_noise_var, 2),
+            "edge_ratio": round(b_edge_ratio, 4),
+            "is_low_texture": is_low_texture,
             "noise_var_ratio": round(noise_var_ratio, 3),
             "ela_mean": round(b_ela_mean, 3),
             "ela_mean_diff": round(ela_mean_diff, 3),
@@ -371,7 +394,10 @@ def compute_perimeter_forensics(
         }
 
     top2_seams = sorted(seam_components, reverse=True)[:2]
-    outpaint_seam_score = round(sum(top2_seams) / max(1, len(top2_seams)), 2)
+    outpaint_seam_score = round(sum(top2_seams) / max(1, len(top2_seams)), 2) if top2_seams else 0.0
+    textured_ela_diffs = [
+        b["ela_mean_diff"] for b in border_diffs.values() if not b["is_low_texture"]
+    ]
 
     return {
         "center_stats": {
@@ -379,8 +405,14 @@ def compute_perimeter_forensics(
             "ela_mean": round(c_ela_mean, 3),
             "ela_var": round(c_ela_var, 3),
         },
+        "outer_ring_stats": {
+            "laplacian_var": round(ring_lap_var, 2),
+            "edge_ratio": round(ring_edge_ratio, 4),
+            "is_low_texture": (ring_lap_var < 85.0) or (ring_edge_ratio < 0.035),
+        },
         "borders": border_diffs,
+        "ignored_low_texture_strips": ignored_low_texture_strips,
         "outpaint_seam_score": outpaint_seam_score,
-        "max_ela_mean_diff": round(max((b["ela_mean_diff"] for b in border_diffs.values()), default=0.0), 3),
+        "max_ela_mean_diff": round(max(textured_ela_diffs, default=0.0), 3),
         "max_noise_var_ratio": round(max((b["noise_var_ratio"] for b in border_diffs.values()), default=1.0), 3),
     }

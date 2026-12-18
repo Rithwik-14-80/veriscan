@@ -164,11 +164,17 @@ def check_burst_ip_rate_limit(
         _burst_ip_timestamps[client_ip] = recent
 
 
-def get_current_user(
+def clear_user_rate_limit(uid: str) -> None:
+    """Remove cached in-memory scan rate-limit timestamps for a deleted user."""
+    with _scan_rate_lock:
+        _user_scan_timestamps.pop(uid, None)
+
+
+def get_current_user_with_claims(
     request: Request,
     db: Session = Depends(get_db),
-) -> User:
-    """Verify Firebase Bearer ID token (including revocation & email_verified) and upsert User."""
+) -> tuple[User, dict]:
+    """Verify Firebase Bearer ID token (including revocation & email_verified), upsert User, and return claims."""
     auth_header = request.headers.get("Authorization", "").strip()
     if not auth_header.startswith("Bearer "):
         raise HTTPException(
@@ -249,4 +255,13 @@ def get_current_user(
             db.commit()
             db.refresh(user)
 
+    return user, decoded_token
+
+
+def get_current_user(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> User:
+    """Verify Firebase Bearer ID token (including revocation & email_verified) and upsert User."""
+    user, _ = get_current_user_with_claims(request, db)
     return user

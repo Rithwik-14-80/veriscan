@@ -1,7 +1,6 @@
 const MENU_ID = "scan-with-veriscan";
 const PRODUCTION_BASE_URL =
   "https://rithwik-14-80--veriscan-backend-fastapi-app.us-east.modal.run";
-const LOCAL_BASE_URL = "http://localhost:8001";
 const ANALYZE_TIMEOUT_MS = 95000;
 const HEALTH_TIMEOUT_MS = 12000;
 const MAX_HISTORY_ITEMS = 10;
@@ -28,11 +27,7 @@ function registerContextMenu() {
 
 chrome.runtime.onInstalled.addListener(() => {
   registerContextMenu();
-  chrome.storage.local.get(["backendMode"], (stored) => {
-    if (!stored.backendMode) {
-      chrome.storage.local.set({ backendMode: "production" });
-    }
-  });
+  chrome.storage.local.set({ backendMode: "production" });
 });
 
 chrome.runtime.onStartup.addListener(() => {
@@ -40,13 +35,7 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 async function getBackendConfig() {
-  return new Promise((resolve) => {
-    chrome.storage.local.get(["backendMode"], (data) => {
-      const mode = data.backendMode === "local" ? "local" : "production";
-      const baseUrl = mode === "local" ? LOCAL_BASE_URL : PRODUCTION_BASE_URL;
-      resolve({ mode, baseUrl });
-    });
-  });
+  return { mode: "production", baseUrl: PRODUCTION_BASE_URL };
 }
 
 function extractProbability(result) {
@@ -309,17 +298,11 @@ async function postImageToBackend(blob, filename) {
     return await resp.json();
   } catch (err) {
     if (err && err.name === "AbortError") {
-      throw new Error(
-        mode === "production"
-          ? "Waking up AI engine, please retry in a few seconds."
-          : "Local analysis timed out. Verify your local FastAPI server is responsive."
-      );
+      throw new Error("Waking up AI engine, please retry in a few seconds.");
     }
     if (err instanceof TypeError) {
       throw new Error(
-        mode === "local"
-          ? "Local backend unreachable at http://localhost:8001. Start FastAPI or switch to Production (Modal)."
-          : "Could not reach VeriScan cloud engine. Please check your connection or retry."
+        "Could not reach VeriScan cloud engine. Please check your connection or retry."
       );
     }
     throw err;

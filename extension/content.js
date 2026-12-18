@@ -900,7 +900,7 @@
       const exifStatusText = String(
         td.exif_status || sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped")
       );
-      const logicVersionText = String(result.logic_version || td.logic_version || sb.logic_version || "2.2.0");
+      const logicVersionText = String(result.logic_version || td.logic_version || sb.logic_version || "2.4.0");
       const backendEnvText = String(result.backend_env || td.backend_env || sb.backend_env || "modal");
       const rawScores = sb.raw_model_scores && typeof sb.raw_model_scores === "object" ? sb.raw_model_scores : null;
       const filename = decodeFilename(fileDetails.filename || result.filename || "Scanned Web Image");
@@ -971,6 +971,9 @@
           <div class="vs-kv-row"><span class="vs-kv-key">RAIW Source</span><span class="vs-kv-val">${raiwVal}% (${escapeHtml(raiwStatusText)})</span></div>
           <div class="vs-kv-row"><span class="vs-kv-key">EXIF Status</span><span class="vs-kv-val">${escapeHtml(exifStatusText)}</span></div>
           <div class="vs-kv-row"><span class="vs-kv-key">Face / Border AI</span><span class="vs-kv-val">${safeNumber(td.face_ai ?? sb.face_synthetic_score ?? result?.face_score, 0).toFixed(1)}% / ${safeNumber(td.border_ai ?? sb.background_synthetic_score ?? result?.background_score, 0).toFixed(1)}%</span></div>
+          ${typeof (td.face_min_px ?? sb.face_min_px) === "number" ? `<div class="vs-kv-row"><span class="vs-kv-key">Face Size / Weight</span><span class="vs-kv-val">${safeNumber(td.face_min_px ?? sb.face_min_px, 0)}px (wt ${safeNumber(td.face_weight, 1).toFixed(2)})</span></div>` : ""}
+          ${Array.isArray(td.ignored_low_texture_strips) && td.ignored_low_texture_strips.length > 0 ? `<div class="vs-kv-row"><span class="vs-kv-key">Ignored Smooth Strips</span><span class="vs-kv-val">${escapeHtml(td.ignored_low_texture_strips.join(", "))}</span></div>` : ""}
+          ${typeof td.border_ela_delta === "number" ? `<div class="vs-kv-row"><span class="vs-kv-key">Border ELA Delta</span><span class="vs-kv-val">${safeNumber(td.border_ela_delta, 0).toFixed(2)}</span></div>` : ""}
           <div class="vs-kv-row"><span class="vs-kv-key">Logic Version / Env</span><span class="vs-kv-val">v${escapeHtml(logicVersionText)} (${escapeHtml(backendEnvText)})</span></div>
           ${scanTime ? `<div class="vs-kv-row"><span class="vs-kv-key">Scan Time</span><span class="vs-kv-val">${escapeHtml(scanTime)}</span></div>` : ""}
           <div class="vs-callout">

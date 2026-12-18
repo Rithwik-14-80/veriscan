@@ -33,6 +33,7 @@ from forensics import (
 )
 from routers.auth_routes import router as auth_router
 from routers.scan_routes import router as scan_router
+from routers.user_routes import router as user_router
 from services.auth import (
     check_burst_ip_rate_limit,
     check_extension_ip_rate_limit,
@@ -163,6 +164,7 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
 
 app.include_router(auth_router)
 app.include_router(scan_router)
+app.include_router(user_router)
 
 
 @app.get("/health")

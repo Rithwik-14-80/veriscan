@@ -1,6 +1,14 @@
 import { auth } from "./firebase.js";
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const MODAL_PRODUCTION_API_URL =
+  "https://rithwik-14-80--veriscan-backend-fastapi-app.us-east.modal.run";
+const DEFAULT_API_BASE_URL = import.meta.env.PROD
+  ? MODAL_PRODUCTION_API_URL
+  : "http://localhost:8000";
+const API_BASE_URL = (import.meta.env.VITE_API_URL || DEFAULT_API_BASE_URL).replace(
+  /\/+$/,
+  ""
+);
 
 export class ApiError extends Error {
   constructor(message, status) {
@@ -93,5 +101,18 @@ export function fetchMyScans() {
 export function deleteMyScan(scanId) {
   return requestJson(`/api/scans/${encodeURIComponent(scanId)}`, {
     method: "DELETE",
+  });
+}
+
+export function fetchUserProfile() {
+  return requestJson("/api/v1/user/profile");
+}
+
+export function deleteUserAccount() {
+  return requestJson("/api/v1/user/account", {
+    method: "DELETE",
+    headers: {
+      "X-Confirm-Delete": "DELETE",
+    },
   });
 }
