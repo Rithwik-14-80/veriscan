@@ -419,6 +419,24 @@
         border-radius: 10px;
       }
       .web-cta:hover { background: var(--accent-hover); }
+      .guard-btn {
+        width: 100%;
+        margin-top: 8px;
+        border: 1px solid var(--border-active);
+        background: rgba(52, 211, 153, 0.14);
+        color: var(--accent);
+        border-radius: 9px;
+        padding: 7px 10px;
+        font-size: 11.5px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .guard-btn:hover { background: rgba(52, 211, 153, 0.22); }
+      .guard-btn.active {
+        background: rgba(244, 63, 94, 0.14);
+        border-color: rgba(244, 63, 94, 0.45);
+        color: #FDA4AF;
+      }
     </style>
   </head>
   <body>
@@ -472,6 +490,22 @@
         </div>
         <div class="history-list" id="history-list">
           <div class="hint">No images scanned yet.</div>
+        </div>
+      </section>
+
+      <section class="card" id="call-guard-card">
+        <div class="row-between">
+          <span class="section-label">Live Call Guard</span>
+          <span class="score-pill" id="call-guard-score">Idle</span>
+        </div>
+        <div class="hint" id="call-guard-status" style="margin-top: 6px;">
+          Idle · WhatsApp Web &amp; Google Meet
+        </div>
+        <button type="button" class="guard-btn" id="call-guard-toggle">
+          Start Call Guard
+        </button>
+        <div class="hint" style="margin-top: 6px; font-size: 10.5px;">
+          Opt-in only &bull; Auto-pauses after 10 min &bull; Frames are never saved
         </div>
       </section>
 

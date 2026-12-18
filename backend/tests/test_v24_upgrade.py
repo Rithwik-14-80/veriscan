@@ -451,3 +451,68 @@ def test_detector_v33_smaug_and_dual_face(monkeypatch):
     assert web_res["ela_heatmap"] is not None and web_res["fft_plot"] is not None
     assert ext_res["ela_heatmap"] is None and ext_res["fft_plot"] is None
     detector._executor.shutdown(wait=False)
+
+
+def test_stream_analyze_frame_endpoint(monkeypatch):
+    png_bytes = _make_png_bytes(320, 240, (100, 120, 140))
+
+    class StreamStub:
+        is_ready = True
+
+        def analyze_video_frame(self, pil_image):
+            assert pil_image.mode == "RGB"
+            return {
+                "frame_score": 0.21,
+                "face_score": 0.18,
+                "whole_score": 0.21,
+                "face_detected": True,
+                "face_box_px": [80, 40, 200, 160],
+                "primary_model": "abacusai/Smaug-AI-Image-Detector",
+                "latency_ms": 42,
+            }
+
+    monkeypatch.setattr(backend_main, "init_firebase", lambda: None)
+    monkeypatch.setattr(auth_service, "STREAM_IP_RATE_LIMIT_MAX", 45, raising=False)
+    auth_service._stream_ip_timestamps.clear()
+
+    with TestClient(backend_main.app) as client:
+        monkeypatch.setattr(backend_main.app.state, "detector", StreamStub(), raising=False)
+        # 1. Valid JPEG/PNG/WEBP frame succeeds in memory
+        r_ok = client.post(
+            "/api/v1/stream/analyze-frame",
+            files={"file": ("call_frame.png", png_bytes, "image/png")},
+        )
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["frame_score"] == 0.21
+        assert body["face_detected"] is True
+        assert body["latency_ms"] == 42
+
+        # 2. Invalid magic bytes rejected
+        r_bad = client.post(
+            "/api/v1/stream/analyze-frame",
+            files={"file": ("bad.jpg", b"not-an-image", "image/jpeg")},
+        )
+        assert r_bad.status_code == 400
+
+        # 3. Over 2MB stream frame rejected with 413
+        too_big = b"\x89PNG\r\n\x1a\n" + (b"\x00" * (2 * 1024 * 1024 + 32))
+        r_big = client.post(
+            "/api/v1/stream/analyze-frame",
+            files={"file": ("big.png", too_big, "image/png")},
+        )
+        assert r_big.status_code == 413
+
+        # 4. Separate 45 req/min stream rate-limit bucket triggers 429 on 46th valid-sized call
+        for _ in range(42):
+            client.post(
+                "/api/v1/stream/analyze-frame",
+                files={"file": ("call_frame.png", png_bytes, "image/png")},
+            )
+        r_limit = client.post(
+            "/api/v1/stream/analyze-frame",
+            files={"file": ("call_frame.png", png_bytes, "image/png")},
+        )
+        assert r_limit.status_code == 429
+
+    auth_service._stream_ip_timestamps.clear()

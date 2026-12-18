@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 import urllib.request
 from typing import Any, Callable
 
@@ -37,6 +38,7 @@ logger = logging.getLogger("veriscan.detector")
 
 DETECTOR_LOGIC_VERSION = "3.3.0"
 MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_STREAM_FRAME_BYTES = 2 * 1024 * 1024
 ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
 MAX_ANALYSIS_LONG_SIDE = 1024
 MAX_CACHE_ENTRIES = 64
@@ -74,6 +76,51 @@ def _resolve_backend_env() -> str:
     ):
         return "modal"
     return "local"
+
+
+def validate_stream_frame_bytes(raw_bytes: bytes) -> Image.Image:
+    """Validate ephemeral stream frame bytes in memory (<=2MB, JPEG/PNG/WEBP, <=25MP)."""
+    if not raw_bytes:
+        raise ImageValidationError(400, "Stream frame payload is empty.")
+    if len(raw_bytes) > MAX_STREAM_FRAME_BYTES:
+        raise ImageValidationError(413, "Stream frame exceeds the 2 MB maximum size limit.")
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as verify_img:
+            fmt = (verify_img.format or "").upper()
+            if fmt not in ALLOWED_IMAGE_FORMATS:
+                raise ImageValidationError(
+                    400,
+                    "Unsupported stream frame format. Only JPEG, PNG, and WEBP are allowed.",
+                )
+            verify_img.verify()
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            fmt = (img.format or "").upper()
+            if fmt not in ALLOWED_IMAGE_FORMATS:
+                raise ImageValidationError(
+                    400,
+                    "Unsupported stream frame format. Only JPEG, PNG, and WEBP are allowed.",
+                )
+            if (img.width * img.height) > Image.MAX_IMAGE_PIXELS:
+                raise ImageValidationError(
+                    413,
+                    "Stream frame exceeds the 25 megapixel safety limit.",
+                )
+            oriented = ImageOps.exif_transpose(img)
+            return oriented.convert("RGB")
+    except ImageValidationError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ImageValidationError(
+            413,
+            "Stream frame exceeds the 25 megapixel safety limit.",
+        ) from exc
+    except (UnidentifiedImageError, SyntaxError, OSError, ValueError) as exc:
+        raise ImageValidationError(
+            400,
+            "Uploaded frame is not a valid JPEG, PNG, or WEBP image.",
+        ) from exc
 
 
 def validate_and_load_image_bytes(
@@ -1301,3 +1348,78 @@ class DeepfakeDetector:
             detector=self,
             visual_fn=visual_fn,
         )
+
+    def analyze_video_frame(self, pil_image: Image.Image) -> dict[str, Any]:
+        """Fast additive live video-frame scorer (no EXIF, no ELA, no FFT, no Stage 2, no DB writes)."""
+        started = time.perf_counter()
+        rgb = _ensure_rgb_pil(pil_image)
+        arr = _ensure_rgb_array(np.asarray(rgb, dtype=np.uint8))
+        rgb, arr = _downscale_for_analysis(rgb, arr, max_side=640)
+        h, w = arr.shape[:2]
+
+        # Run face detection with clear live-call threshold (min(w, h) >= 56) & 20% padding
+        box_xywh, _ = self._detect_face_box(arr)
+        face_crop = None
+        face_box_px = None
+        face_detected = False
+
+        if box_xywh is not None:
+            fx, fy, fw, fh = box_xywh
+            if min(fw, fh) >= 56:
+                face_detected = True
+                face_box_px = [fx, fy, fx + fw, fy + fh]
+                pad_x = int(fw * 0.20)
+                pad_y = int(fh * 0.20)
+                rx0 = max(0, fx - pad_x)
+                ry0 = max(0, fy - pad_y)
+                rx1 = min(w, fx + fw + pad_x)
+                ry1 = min(h, fy + fh + pad_y)
+                face_crop = rgb.crop((rx0, ry0, max(rx0 + 48, rx1), max(ry0 + 48, ry1)))
+
+        # Primary whole-image score (reuses loaded global model without duplicating weights)
+        primary_model_name = getattr(self, "primary_model_id", FALLBACK_MODEL_A_ID)
+        if getattr(self, "smaug_detector", None) is not None:
+            whole_score = self._extract_smaug_prob(rgb)
+        else:
+            views = _build_aspect_preserving_views(rgb, max_views=1)
+            a_inputs = {k: v.to(self.device) for k, v in self.ai_processor(images=views, return_tensors="pt").items()}
+            with torch.inference_mode(), self._autocast_ctx():
+                a_probs = torch.softmax(self.ai_model(**a_inputs).logits.float().cpu(), dim=-1)
+            whole_score = min(1.0, max(0.0, float(a_probs[:, self.ai_pos_idx].mean().item())))
+
+        face_score: float | None = None
+        if face_detected and face_crop is not None:
+            v1_inputs = {
+                k: v.to(self.device) for k, v in self.df_v1_processor(images=[face_crop], return_tensors="pt").items()
+            }
+            with torch.inference_mode(), self._autocast_ctx():
+                v1_probs = torch.softmax(self.df_v1_model(**v1_inputs).logits.float().cpu(), dim=-1)
+            p_face_v1 = min(1.0, max(0.0, float(v1_probs[0, self.df_v1_fake_idx].item())))
+
+            if getattr(self, "df_v2_model", None) is not None and self.df_v2_processor is not None:
+                v2_inputs = {
+                    k: v.to(self.device)
+                    for k, v in self.df_v2_processor(images=[face_crop], return_tensors="pt").items()
+                }
+                with torch.inference_mode(), self._autocast_ctx():
+                    v2_probs = torch.softmax(self.df_v2_model(**v2_inputs).logits.float().cpu(), dim=-1)
+                p_face_v2 = min(1.0, max(0.0, float(v2_probs[0, self.df_v2_fake_idx].item())))
+            else:
+                p_face_v2 = p_face_v1
+
+            face_score = 0.55 * p_face_v2 + 0.45 * p_face_v1
+            if max(p_face_v1, p_face_v2) >= 0.72 and min(p_face_v1, p_face_v2) >= 0.38:
+                face_score = max(face_score, max(p_face_v1, p_face_v2))
+            face_score = round(min(1.0, max(0.0, face_score)), 4)
+
+        frame_score = max(whole_score, face_score) if face_score is not None else whole_score
+
+        return {
+            "frame_score": round(min(1.0, max(0.0, frame_score)), 4),
+            "face_score": face_score,
+            "whole_score": round(min(1.0, max(0.0, whole_score)), 4),
+            "face_detected": face_detected,
+            "face_box_px": face_box_px,
+            "primary_model": primary_model_name,
+            "latency_ms": int(round((time.perf_counter() - started) * 1000.0)),
+        }

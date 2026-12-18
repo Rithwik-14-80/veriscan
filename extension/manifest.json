@@ -22,6 +22,11 @@
       "js": ["content.js"],
       "css": ["content.css"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://web.whatsapp.com/*", "https://meet.google.com/*"],
+      "js": ["call_guard.js"],
+      "run_at": "document_idle"
     }
   ],
   "action": {

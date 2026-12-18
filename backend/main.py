@@ -18,6 +18,7 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import numpy as np
@@ -38,6 +39,7 @@ from services.auth import (
     check_burst_ip_rate_limit,
     check_extension_ip_rate_limit,
     check_scan_rate_limit,
+    check_stream_ip_rate_limit,
     get_current_user,
     init_firebase,
 )
@@ -45,7 +47,9 @@ from services.detector import (
     DeepfakeDetector,
     ImageValidationError,
     MAX_IMAGE_UPLOAD_BYTES,
+    MAX_STREAM_FRAME_BYTES,
     analyze_image_bytes,
+    validate_stream_frame_bytes,
 )
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
@@ -311,6 +315,31 @@ async def analyze_extension_image(
         "provenance": analysis["provenance"],
         "file_details": analysis["file_details"],
     }
+
+
+@app.post("/api/v1/stream/analyze-frame")
+async def analyze_stream_frame(
+    request: Request,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Ephemeral in-memory live video-call frame analysis (<=2MB, 45 req/min per IP, zero storage)."""
+    check_stream_ip_rate_limit(request)
+    raw_bytes = await _read_upload_limited(
+        file,
+        MAX_STREAM_FRAME_BYTES,
+        "Stream frame exceeds the 2 MB maximum size limit.",
+    )
+    try:
+        pil_image = validate_stream_frame_bytes(raw_bytes)
+        return await run_in_threadpool(app.state.detector.analyze_video_frame, pil_image)
+    except ImageValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    except Exception as exc:
+        logger.warning("Stream frame analysis failed safely.")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to analyze stream frame.",
+        ) from exc
 
 
 @app.post("/api/analyze-video")

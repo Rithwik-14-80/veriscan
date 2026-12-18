@@ -2,8 +2,11 @@ const MENU_ID = "scan-with-veriscan";
 const PRODUCTION_BASE_URL =
   "https://rithwik-14-80--veriscan-backend-fastapi-app.us-east.modal.run";
 const ANALYZE_TIMEOUT_MS = 95000;
+const STREAM_FRAME_TIMEOUT_MS = 10000;
 const HEALTH_TIMEOUT_MS = 12000;
 const MAX_HISTORY_ITEMS = 10;
+
+let callFrameInFlight = false;
 
 function registerContextMenu() {
   try {
@@ -569,6 +572,113 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ok: false,
           message: err instanceof Error ? err.message : "Scan failed.",
         });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === "VERISCAN_ANALYZE_CALL_FRAME") {
+    if (callFrameInFlight) {
+      sendResponse({ skipped: true, reason: "in_flight" });
+      return false;
+    }
+    const imageDataUrl = String(message.imageDataUrl || "");
+    if (!imageDataUrl.startsWith("data:image/")) {
+      sendResponse({ error: "Invalid frame payload." });
+      return false;
+    }
+
+    callFrameInFlight = true;
+    (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), STREAM_FRAME_TIMEOUT_MS);
+      try {
+        const { baseUrl } = await getBackendConfig();
+        const blob = dataUrlToBlob(imageDataUrl);
+        const formData = new FormData();
+        formData.append("file", blob, "call_frame.jpg");
+
+        const resp = await fetch(`${baseUrl}/api/v1/stream/analyze-frame`, {
+          method: "POST",
+          headers: {
+            "X-VeriScan-Client": "chrome-extension",
+          },
+          body: formData,
+          signal: controller.signal,
+        });
+
+        if (!resp.ok) {
+          let detail = "";
+          try {
+            const errBody = await resp.json();
+            detail = errBody?.detail || "";
+          } catch {
+            detail = "";
+          }
+          sendResponse({
+            error: detail || `Stream frame failed (HTTP ${resp.status}).`,
+            status: resp.status,
+          });
+          return;
+        }
+
+        const data = await resp.json();
+        sendResponse(data);
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          sendResponse({ error: "Frame analysis timed out." });
+        } else {
+          sendResponse({
+            error: err instanceof Error ? err.message : "Could not reach VeriScan stream engine.",
+          });
+        }
+      } finally {
+        clearTimeout(timer);
+        callFrameInFlight = false;
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === "VERISCAN_CALL_GUARD_STATE") {
+    (async () => {
+      try {
+        const defaultState = {
+          enabled: false,
+          activeTabSite: "",
+          statusText: "Idle",
+          smoothedScore: null,
+          framesCount: 0,
+          pausedReason: "",
+          verdictTier: "idle",
+          updatedAt: Date.now(),
+        };
+        if (message.state && typeof message.state === "object") {
+          const current = await new Promise((resolve) => {
+            chrome.storage.local.get(["callGuardState"], (data) => {
+              resolve(data.callGuardState || defaultState);
+            });
+          });
+          const nextState = {
+            ...defaultState,
+            ...current,
+            ...message.state,
+            updatedAt: Date.now(),
+          };
+          await new Promise((resolve) => {
+            chrome.storage.local.set({ callGuardState: nextState }, resolve);
+          });
+          sendResponse({ ok: true, state: nextState });
+        } else {
+          const existing = await new Promise((resolve) => {
+            chrome.storage.local.get(["callGuardState"], (data) => {
+              resolve(data.callGuardState || defaultState);
+            });
+          });
+          sendResponse({ ok: true, state: existing });
+        }
+      } catch {
+        sendResponse({ ok: false });
       }
     })();
     return true;

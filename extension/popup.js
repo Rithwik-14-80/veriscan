@@ -9,6 +9,9 @@ const clearHistoryBtn = document.getElementById("clear-history");
 const latestScanCard = document.getElementById("latest-scan-card");
 const latestScanBody = document.getElementById("latest-scan-body");
 const clearLatestBtn = document.getElementById("clear-latest");
+const callGuardScoreEl = document.getElementById("call-guard-score");
+const callGuardStatusEl = document.getElementById("call-guard-status");
+const callGuardToggleBtn = document.getElementById("call-guard-toggle");
 
 let currentHistoryItems = [];
 let activeScanId = null;
@@ -327,14 +330,73 @@ function renderHistory(items) {
   });
 }
 
+function renderCallGuard(state) {
+  if (!callGuardScoreEl || !callGuardStatusEl || !callGuardToggleBtn) return;
+  const st = state && typeof state === "object" ? state : {};
+  const enabled = Boolean(st.enabled);
+  const site = st.activeTabSite ? ` on ${st.activeTabSite}` : "";
+  const statusText = st.statusText || (enabled ? `Scanning${site}` : "Idle · WhatsApp Web & Google Meet");
+
+  callGuardStatusEl.textContent = enabled && st.activeTabSite && !statusText.includes(st.activeTabSite)
+    ? `${statusText}${site}`
+    : statusText;
+
+  if (typeof st.smoothedScore === "number" && Number.isFinite(st.smoothedScore)) {
+    callGuardScoreEl.textContent = `${st.smoothedScore.toFixed(1)}%`;
+    const tier = st.verdictTier || "";
+    const cls = tier === "alert" ? "crimson" : tier === "authentic" ? "emerald" : "amber";
+    callGuardScoreEl.className = `score-pill ${cls}`;
+  } else {
+    callGuardScoreEl.textContent = enabled ? "Live" : "Idle";
+    callGuardScoreEl.className = enabled ? "score-pill amber" : "score-pill";
+  }
+
+  callGuardToggleBtn.classList.toggle("active", enabled);
+  callGuardToggleBtn.textContent = enabled ? "Pause Call Guard" : "Start Call Guard";
+}
+
+function isSupportedCallUrl(url) {
+  return /^https:\/\/(web\.whatsapp\.com|meet\.google\.com)\//i.test(String(url || ""));
+}
+
+function refreshCallGuardState() {
+  if (!callGuardToggleBtn) return;
+  if (chrome.tabs && typeof chrome.tabs.query === "function") {
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs && tabs[0];
+      if (tab && tab.id && isSupportedCallUrl(tab.url)) {
+        chrome.tabs.sendMessage(tab.id, { type: "VERISCAN_GET_CALL_GUARD_STATUS" }, (res) => {
+          if (!chrome.runtime.lastError && res && res.ok) {
+            renderCallGuard(res);
+            return;
+          }
+          chrome.runtime.sendMessage({ type: "VERISCAN_CALL_GUARD_STATE" }, (stored) => {
+            if (!chrome.runtime.lastError && stored?.state) renderCallGuard(stored.state);
+          });
+        });
+        return;
+      }
+      chrome.runtime.sendMessage({ type: "VERISCAN_CALL_GUARD_STATE" }, (stored) => {
+        if (!chrome.runtime.lastError && stored?.state) renderCallGuard(stored.state);
+      });
+    });
+  } else {
+    chrome.runtime.sendMessage({ type: "VERISCAN_CALL_GUARD_STATE" }, (stored) => {
+      if (!chrome.runtime.lastError && stored?.state) renderCallGuard(stored.state);
+    });
+  }
+}
+
 function loadState() {
-  chrome.storage.local.get(["latestScan", "scanHistory"], (data) => {
+  chrome.storage.local.get(["latestScan", "scanHistory", "callGuardState"], (data) => {
     renderModeUI();
     const items = Array.isArray(data.scanHistory) ? data.scanHistory : [];
     const activeRecord = data.latestScan || items[0] || null;
     renderLatestScan(activeRecord);
     renderHistory(items);
+    renderCallGuard(data.callGuardState || null);
     checkHealth();
+    refreshCallGuardState();
   });
 }
 
@@ -356,6 +418,9 @@ clearHistoryBtn.addEventListener("click", () => {
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
+  if (changes.callGuardState) {
+    renderCallGuard(changes.callGuardState.newValue || null);
+  }
   if (changes.latestScan || changes.scanHistory) {
     chrome.storage.local.get(["latestScan", "scanHistory"], (data) => {
       const items = Array.isArray(data.scanHistory) ? data.scanHistory : [];
@@ -365,6 +430,40 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     });
   }
 });
+
+if (callGuardToggleBtn) {
+  callGuardToggleBtn.addEventListener("click", () => {
+    if (!chrome.tabs || typeof chrome.tabs.query !== "function") return;
+    chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
+      const tab = tabs && tabs[0];
+      if (!tab || !tab.id || !isSupportedCallUrl(tab.url)) {
+        if (callGuardStatusEl) {
+          callGuardStatusEl.textContent = "Open a WhatsApp Web or Google Meet tab to start Live Guard.";
+        }
+        return;
+      }
+      chrome.tabs.sendMessage(tab.id, { type: "VERISCAN_TOGGLE_CALL_GUARD" }, async (res) => {
+        if (!chrome.runtime.lastError && res && res.ok) {
+          refreshCallGuardState();
+          return;
+        }
+        if (chrome.scripting && typeof chrome.scripting.executeScript === "function") {
+          try {
+            await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["call_guard.js"] });
+            chrome.tabs.sendMessage(tab.id, { type: "VERISCAN_TOGGLE_CALL_GUARD" }, () => {
+              void chrome.runtime.lastError;
+              refreshCallGuardState();
+            });
+          } catch {
+            if (callGuardStatusEl) {
+              callGuardStatusEl.textContent = "Refresh the call tab and click Start Call Guard again.";
+            }
+          }
+        }
+      });
+    });
+  });
+}
 
 function showInlineStatus(html, isError = false) {
   popupResult.style.display = "block";

@@ -28,10 +28,13 @@ EXTENSION_RATE_LIMIT_MAX = int(os.getenv("EXTENSION_RATE_LIMIT_MAX", "30"))
 EXTENSION_RATE_LIMIT_LOCAL_MAX = int(os.getenv("EXTENSION_RATE_LIMIT_LOCAL_MAX", "200"))
 BURST_IP_RATE_LIMIT_MAX = int(os.getenv("BURST_IP_RATE_LIMIT_MAX", "20"))
 BURST_IP_RATE_LIMIT_WINDOW_SECONDS = 60.0
+STREAM_IP_RATE_LIMIT_MAX = int(os.getenv("STREAM_IP_RATE_LIMIT_MAX", "45"))
+STREAM_IP_RATE_LIMIT_WINDOW_SECONDS = 60.0
 SCAN_RATE_LIMIT_WINDOW_SECONDS = 3600.0
 _user_scan_timestamps: dict[str, list[float]] = {}
 _ext_ip_timestamps: dict[str, list[float]] = {}
 _burst_ip_timestamps: dict[str, list[float]] = {}
+_stream_ip_timestamps: dict[str, list[float]] = {}
 _scan_rate_lock = Lock()
 
 
@@ -162,6 +165,27 @@ def check_burst_ip_rate_limit(
             )
         recent.append(now)
         _burst_ip_timestamps[client_ip] = recent
+
+
+def check_stream_ip_rate_limit(
+    request: Request,
+    max_requests: int = STREAM_IP_RATE_LIMIT_MAX,
+    window_seconds: float = STREAM_IP_RATE_LIMIT_WINDOW_SECONDS,
+) -> None:
+    """Enforce dedicated per-IP rate limit (45 requests/min) for live call frame analysis."""
+    client_ip = _extract_client_ip(request)
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _scan_rate_lock:
+        recent = [ts for ts in _stream_ip_timestamps.get(client_ip, []) if ts > cutoff]
+        if len(recent) >= max_requests:
+            _stream_ip_timestamps[client_ip] = recent
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Live stream frame rate limit reached. Slowing down requests.",
+            )
+        recent.append(now)
+        _stream_ip_timestamps[client_ip] = recent
 
 
 def clear_user_rate_limit(uid: str) -> None:

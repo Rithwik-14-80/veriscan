@@ -106,7 +106,7 @@ image = (
     memory=8192,
     cpu=2.0,
     timeout=300,
-    scaledown_window=120,
+    scaledown_window=180,
 )
 @modal.asgi_app()
 def fastapi_app():
