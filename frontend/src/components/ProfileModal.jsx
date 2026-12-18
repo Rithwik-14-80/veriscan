@@ -133,7 +133,11 @@ export default function ProfileModal({
       if (err?.code === "auth/requires-recent-login") {
         setNeedsPasswordReauth(true);
       }
-      setDeleteError(err?.message || "Failed to permanently delete account.");
+      const message =
+        err?.message === "Failed to fetch"
+          ? "Network or CORS error contacting the backend API. Please try again shortly."
+          : err?.message || "Failed to permanently delete account.";
+      setDeleteError(message);
     } finally {
       setDeleting(false);
     }

@@ -50,11 +50,19 @@ async function requestJson(path, options = {}, { authenticated = true, forceRefr
     ? await getBearerHeaders(options.headers || {}, forceRefresh)
     : { ...(options.headers || {}) };
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers,
-    credentials: "include",
-  });
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      headers,
+      credentials: "include",
+    });
+  } catch {
+    throw new ApiError(
+      "Network or CORS error reaching the VeriScan API. Please wait a moment and try again.",
+      0
+    );
+  }
 
   if (!response.ok) {
     const message = await parseErrorMessage(response);
@@ -109,10 +117,14 @@ export function fetchUserProfile() {
 }
 
 export function deleteUserAccount() {
-  return requestJson("/api/v1/user/account", {
-    method: "DELETE",
-    headers: {
-      "X-Confirm-Delete": "DELETE",
+  return requestJson(
+    "/api/v1/user/account",
+    {
+      method: "DELETE",
+      headers: {
+        "X-Confirm-Delete": "DELETE",
+      },
     },
-  });
+    { authenticated: true, forceRefresh: true }
+  );
 }

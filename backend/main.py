@@ -146,15 +146,6 @@ app = FastAPI(
     openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_parse_allowed_origins(),
-    allow_origin_regex=r"^chrome-extension://[a-zA-Z0-9_-]+$",
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-VeriScan-Client"],
-)
-
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -539,3 +530,22 @@ async def analyze_video(
         "frames": analyzed_frames,
         "processing_ms": round((time.perf_counter() - started) * 1000.0, 1),
     }
+
+
+# Register CORSMiddleware LAST (outermost LIFO layer) so CORS headers attach on 429 and 500 responses.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_parse_allowed_origins(),
+    allow_origin_regex=r"^chrome-extension://[a-zA-Z0-9_-]+$",
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Confirm-Delete",
+        "X-VeriScan-Client",
+        "Accept",
+        "Origin",
+    ],
+    max_age=600,
+)
