@@ -53,14 +53,22 @@ base_image = (
     .apt_install("ffmpeg", "libgl1", "libglib2.0-0", "ca-certificates")
 )
 torch_image = (
-    base_image.pip_install("torch")
+    base_image.pip_install("torch", "torchvision")
     if MODAL_GPU
-    else base_image.pip_install("torch", index_url="https://download.pytorch.org/whl/cpu")
+    else base_image.pip_install(
+        "torch",
+        "torchvision",
+        index_url="https://download.pytorch.org/whl/cpu",
+    )
 )
 
 image = (
     torch_image
-    .pip_install("raiw-source-classify>=0.13.0")
+    .pip_install(
+        "raiw-source-classify>=0.13.0",
+        "transformers>=4.44.0",
+        "sentence-transformers[image]>=3.0.0",
+    )
     .pip_install_from_requirements(str(REQUIREMENTS_PATH))
     .env(
         {
