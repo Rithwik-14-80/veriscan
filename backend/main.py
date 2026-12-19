@@ -44,6 +44,7 @@ from services.auth import (
     init_firebase,
 )
 from services.detector import (
+    DETECTOR_LOGIC_VERSION,
     DeepfakeDetector,
     ImageValidationError,
     MAX_IMAGE_UPLOAD_BYTES,
@@ -163,9 +164,33 @@ app.include_router(user_router)
 
 
 @app.get("/health")
-def root_health_check() -> dict[str, str]:
-    """Lightweight cloud container liveness check."""
-    return {"status": "ok"}
+def root_health_check() -> dict[str, Any]:
+    """Service liveness and loaded model metadata (safe public fields only)."""
+    detector = getattr(app.state, "detector", None)
+    if detector is None:
+        return {
+            "status": "ok",
+            "model_ready": False,
+            "logic_version": DETECTOR_LOGIC_VERSION,
+            "primary_model": None,
+            "fallback_active": False,
+            "face_detector_active": False,
+            "face_detector_backend": "none",
+        }
+    face_active, face_backend = (
+        detector.get_face_detector_status()
+        if hasattr(detector, "get_face_detector_status")
+        else (True, "unknown")
+    )
+    return {
+        "status": "ok",
+        "model_ready": True,
+        "logic_version": DETECTOR_LOGIC_VERSION,
+        "primary_model": getattr(detector, "primary_model_id", None),
+        "fallback_active": bool(getattr(detector, "fallback_active", False)),
+        "face_detector_active": face_active,
+        "face_detector_backend": face_backend,
+    }
 
 
 @app.get("/api/health")

@@ -2,13 +2,11 @@ import { auth } from "./firebase.js";
 
 const MODAL_PRODUCTION_API_URL =
   "https://rithwik-14-80--veriscan-backend-fastapi-app.us-east.modal.run";
-const DEFAULT_API_BASE_URL = import.meta.env.PROD
-  ? MODAL_PRODUCTION_API_URL
-  : "http://localhost:8000";
-const API_BASE_URL = (import.meta.env.VITE_API_URL || DEFAULT_API_BASE_URL).replace(
-  /\/+$/,
-  ""
-);
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  MODAL_PRODUCTION_API_URL
+).replace(/\/+$/, "");
 
 export class ApiError extends Error {
   constructor(message, status) {

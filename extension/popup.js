@@ -1,6 +1,8 @@
 const healthDot = document.getElementById("health-dot");
 const healthText = document.getElementById("health-text");
 const modeUrlLabel = document.getElementById("mode-url-label");
+const btnProd = document.getElementById("btn-prod");
+const btnLocal = document.getElementById("btn-local");
 const dropzone = document.getElementById("dropzone");
 const fileInput = document.getElementById("file-input");
 const popupResult = document.getElementById("popup-result");
@@ -139,8 +141,13 @@ function buildFallbackChecks(record) {
   ];
 }
 
-function renderModeUI() {
-  if (modeUrlLabel) modeUrlLabel.textContent = "Modal Cloud · v3.3.0";
+function renderModeUI(mode = "production") {
+  const isLocal = mode === "local";
+  if (btnProd) btnProd.classList.toggle("active", !isLocal);
+  if (btnLocal) btnLocal.classList.toggle("active", isLocal);
+  if (modeUrlLabel) {
+    modeUrlLabel.textContent = isLocal ? "127.0.0.1:8001 · Local" : "Modal Cloud · v3.3.0";
+  }
 }
 
 function checkHealth() {
@@ -255,7 +262,7 @@ function renderLatestScan(record) {
         <div class="kv-row"><span>EXIF Status</span><span class="kv-val">${escapeHtml(td.exif_status || sb.exif_status || (sb.oem_camera_exif?.intact ? "Intact OEM EXIF" : "Missing / Stripped"))}</span></div>
         <div class="kv-row"><span>Face / Border AI</span><span class="kv-val">${safeNumber(td.face_ai ?? sb.face_synthetic_score ?? record.face_score, 0).toFixed(1)}% / ${safeNumber(td.border_ai ?? sb.background_synthetic_score ?? record.background_score, 0).toFixed(1)}%</span></div>
         ${td.stage_exited ? `<div class="kv-row"><span>Stage Exited</span><span class="kv-val">${escapeHtml(String(td.stage_exited))}</span></div>` : ""}
-        ${td.primary_model ? `<div class="kv-row"><span>Primary Model</span><span class="kv-val">${escapeHtml(String(td.primary_model))}</span></div>` : ""}
+        ${td.primary_model ? `<div class="kv-row"><span>Primary Model</span><span class="kv-val">${escapeHtml(String(td.primary_model))}${td.fallback_active ? " (Fallback)" : ""}</span></div>` : ""}
         ${(td.p_face_v2 ?? td.p_c_face ?? td.model_c_face_crop) !== undefined ? `<div class="kv-row"><span>Dual-Face (v2 / v1)</span><span class="kv-val">${typeof td.p_face_v2 === "number" ? `${(safeNumber(td.p_face_v2, 0) * 100).toFixed(1)}% / ${(safeNumber(td.p_face_v1, 0) * 100).toFixed(1)}%` : escapeHtml(String(td.p_face_v2 ?? td.p_c_face ?? td.model_c_face_crop))}</span></div>` : ""}
         ${td.face_detector_used ? `<div class="kv-row"><span>Face Detector / Area</span><span class="kv-val">${escapeHtml(String(td.face_detector_used))} (${(safeNumber(td.face_area_ratio, 0) * 100).toFixed(1)}%)</span></div>` : ""}
         ${typeof td.bg_ai_score === "number" ? `<div class="kv-row"><span>Stage 2 Textured BG AI</span><span class="kv-val">${(safeNumber(td.bg_ai_score, 0) * 100).toFixed(1)}% (ELA ${safeNumber(td.bg_ela_delta, 0).toFixed(2)})</span></div>` : ""}
@@ -387,9 +394,19 @@ function refreshCallGuardState() {
   }
 }
 
+function setMode(mode) {
+  chrome.storage.local.set({ backendMode: mode }, () => {
+    renderModeUI(mode);
+    checkHealth();
+  });
+}
+
+if (btnProd) btnProd.addEventListener("click", () => setMode("production"));
+if (btnLocal) btnLocal.addEventListener("click", () => setMode("local"));
+
 function loadState() {
-  chrome.storage.local.get(["latestScan", "scanHistory", "callGuardState"], (data) => {
-    renderModeUI();
+  chrome.storage.local.get(["backendMode", "latestScan", "scanHistory", "callGuardState"], (data) => {
+    renderModeUI(data.backendMode === "local" ? "local" : "production");
     const items = Array.isArray(data.scanHistory) ? data.scanHistory : [];
     const activeRecord = data.latestScan || items[0] || null;
     renderLatestScan(activeRecord);

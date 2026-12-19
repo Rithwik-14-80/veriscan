@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { LockKeyhole } from "lucide-react";
+import { LockKeyhole, Monitor } from "lucide-react";
 import { checkApiHealth } from "../services/api.js";
 import Forensic3DBackground from "./Forensic3DBackground.jsx";
 import ForensicShowcase from "./ForensicShowcase.jsx";
@@ -9,6 +9,7 @@ import LoginForm from "./LoginForm.jsx";
 import RegisterForm from "./RegisterForm.jsx";
 import VerifyEmailCard from "./VerifyEmailCard.jsx";
 import LegalModal from "./LegalModal.jsx";
+import DesktopGuardCard from "./DesktopGuardCard.jsx";
 
 export default function AuthLanding({
   onLogin,
@@ -42,7 +43,14 @@ export default function AuthLanding({
       }
     }
     pollHealth();
-    return () => {
+    const handleScrollToDesktopGuard = () => {
+    const el = document.getElementById("desktop-guard-companion");
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  };
+
+  return () => {
       active = false;
     };
   }, []);
@@ -50,6 +58,13 @@ export default function AuthLanding({
   const handleAnchorSwitch = (tab) => {
     setAuthTab(tab);
     const el = document.getElementById("auth-card");
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  };
+
+  const handleScrollToDesktopGuard = () => {
+    const el = document.getElementById("desktop-guard-companion");
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     }
@@ -79,6 +94,18 @@ export default function AuthLanding({
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={handleScrollToDesktopGuard}
+              className="hidden h-9 cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--accent-primary-muted)] px-3 text-xs font-semibold text-[var(--accent-primary)] shadow-[0_0_16px_rgba(52,211,153,0.16)] transition-all duration-150 hover:border-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20 md:inline-flex"
+            >
+              <Monitor className="h-3.5 w-3.5 shrink-0" />
+              <span>Desktop Guard (.exe)</span>
+              <span className="rounded border border-[var(--accent-primary)]/40 bg-[var(--bg-base)] px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-[var(--accent-primary)]">
+                Win
+              </span>
+            </button>
+
             <div
               className={`flex h-9 items-center gap-2 rounded-full border px-3 text-xs font-medium ${
                 apiStatus === "online"
@@ -204,7 +231,14 @@ export default function AuthLanding({
                       { id: "register", label: "Create Account" },
                     ].map((tab) => {
                       const isActive = authTab === tab.id;
-                      return (
+                      const handleScrollToDesktopGuard = () => {
+    const el = document.getElementById("desktop-guard-companion");
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  };
+
+  return (
                         <button
                           key={tab.id}
                           type="button"
@@ -257,6 +291,8 @@ export default function AuthLanding({
             </TiltCard3D>
           </div>
         </div>
+
+        <DesktopGuardCard className="mt-8" />
       </main>
 
       <footer className="cyber-footer relative z-10 py-4 text-xs">

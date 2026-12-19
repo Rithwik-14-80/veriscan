@@ -4,7 +4,8 @@ from datetime import datetime
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, status
+from fastapi.responses import JSONResponse
 import firebase_admin
 from firebase_admin import auth as firebase_auth
 from pydantic import BaseModel
@@ -91,28 +92,29 @@ def delete_user_account(
     x_confirm_delete: Optional[str] = Header(default=None, alias="X-Confirm-Delete"),
     auth_ctx: tuple[User, dict] = Depends(get_current_user_with_claims),
     db: Session = Depends(get_db),
-) -> AccountDeleteResponse:
+):
     """Permanently delete user's scan records, database profile, and Firebase Auth user."""
     if (x_confirm_delete or "").strip() != "DELETE":
-        raise HTTPException(
+        return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Account deletion requires header X-Confirm-Delete: DELETE.",
+            content={"detail": "Account deletion requires header X-Confirm-Delete: DELETE."},
         )
 
     user, _ = auth_ctx
     uid = user.id
 
     try:
+        # Delete child scan_records rows before parent users row cleanly in one transaction.
         db.query(ScanRecord).filter(ScanRecord.user_id == uid).delete(synchronize_session=False)
         db.query(User).filter(User.id == uid).delete(synchronize_session=False)
         db.commit()
-    except Exception as exc:
+    except Exception:
         db.rollback()
-        logger.warning("Database deletion failed for authenticated account.")
-        raise HTTPException(
+        logger.exception("Database deletion failed for authenticated account.")
+        return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Could not delete account records. Please try again later.",
-        ) from exc
+            content={"detail": "Could not delete account records. Please try again later."},
+        )
 
     clear_user_rate_limit(uid)
 
@@ -125,8 +127,8 @@ def delete_user_account(
     except firebase_auth.UserNotFoundError:
         deleted_firebase = False
     except Exception:
-        # DB rows are already permanently wiped; client handles Firebase user deletion fallback.
-        logger.warning("Firebase Admin delete_user failed after DB cleanup.")
+        # DB rows are already permanently wiped; return HTTP 200 so client SDK completes Firebase removal.
+        logger.warning("Firebase Admin delete_user failed after DB cleanup; falling back to client deletion.")
         deleted_firebase = False
 
     return AccountDeleteResponse(

@@ -564,6 +564,24 @@ def analyze_pil_image(
     provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reusable core pipeline ensuring 100% parity across Web, Extension, and live frames."""
+    # Extract EXIF before ImageOps.exif_transpose() strips original EXIF tags.
+    if provenance is None:
+        raw_exif_probe: dict[str, Any] = {}
+        try:
+            exif_data = pil_image.getexif()
+            if exif_data:
+                from PIL import ExifTags
+
+                for tag_id, val in exif_data.items():
+                    raw_exif_probe[str(ExifTags.TAGS.get(tag_id, tag_id))] = val
+        except Exception:
+            pass
+        provenance = scan_pil_exif_for_ai(
+            pil_image,
+            raw_exif_probe,
+            {"provenance_ai_detected": False, "oem_camera_exif": {"camera_fields_present": []}},
+        )
+
     rgb_pil = _ensure_rgb_pil(pil_image)
     image_rgb = np.asarray(rgb_pil, dtype=np.uint8)
     backend_env = _resolve_backend_env()
@@ -577,8 +595,6 @@ def analyze_pil_image(
     else:
         sha256_hash = hashlib.sha256(rgb_pil.tobytes()).hexdigest()
 
-    if provenance is None:
-        provenance = {"provenance_ai_detected": False, "oem_camera_exif": {"camera_fields_present": []}}
     if file_details is None:
         w, h = rgb_pil.size
         file_details = {
@@ -745,6 +761,7 @@ class DeepfakeDetector:
         self.ai_pos_idx = 0
         self.ai_hum_idx = 1
         self.primary_model_id = FALLBACK_MODEL_A_ID
+        self.fallback_active = True
 
         try:
             smaug_dir = snapshot_download(PRIMARY_SMAUG_MODEL_ID, local_files_only=offline_only)
@@ -759,9 +776,15 @@ class DeepfakeDetector:
                 smaug.eval()
             self.smaug_detector = smaug
             self.primary_model_id = PRIMARY_SMAUG_MODEL_ID
-            logger.info("Loaded Primary Whole-Image Detector: %s", PRIMARY_SMAUG_MODEL_ID)
+            self.fallback_active = False
+            logger.info("Loaded Primary Whole-Image Detector: %s (fallback_active=False)", PRIMARY_SMAUG_MODEL_ID)
         except Exception as exc:
-            logger.warning("Smaug-AI unavailable (%s); falling back to %s.", exc, FALLBACK_MODEL_A_ID)
+            self.fallback_active = True
+            logger.error(
+                "FALLBACK ACTIVE: Smaug-AI-Image-Detector unavailable (%s); using %s instead.",
+                exc,
+                FALLBACK_MODEL_A_ID,
+            )
             self.ai_processor = AutoImageProcessor.from_pretrained(FALLBACK_MODEL_A_ID, local_files_only=offline_only)
             self.ai_model = AutoModelForImageClassification.from_pretrained(
                 FALLBACK_MODEL_A_ID, local_files_only=offline_only
@@ -823,6 +846,22 @@ class DeepfakeDetector:
         if self.use_cuda_amp:
             return torch.autocast("cuda", dtype=torch.float16)
         return nullcontext()
+
+    def get_face_detector_status(self) -> tuple[bool, str]:
+        """Report whether a face detector backend is active and which tier is primary."""
+        if getattr(self, "mtcnn", None) is not None:
+            return True, "mtcnn"
+        if getattr(self, "yunet", None) is not None:
+            return True, "yunet"
+        for name, attr in (
+            ("haar_default", "face_cascade"),
+            ("haar_alt2", "face_cascade_alt"),
+            ("haar_profile", "face_cascade_profile"),
+        ):
+            clf = getattr(self, attr, None)
+            if clf is not None and not clf.empty():
+                return True, name
+        return False, "none"
 
     def _detect_face_box(self, arr_rgb: np.ndarray) -> tuple[list[int] | None, str]:
         """Detect largest face box [x, y, w, h] via MTCNN / YuNet -> multi-cascade + tilt/CLAHE Haar."""
@@ -1162,6 +1201,7 @@ class DeepfakeDetector:
             "logic_version": DETECTOR_LOGIC_VERSION,
             "backend_env": backend_env,
             "primary_model": primary_model_name,
+            "fallback_active": not primary_is_smaug,
             "p_primary": round(p_primary, 4),
             "p_secondary": round(p_secondary, 4),
             "p_face_v2": round(p_face_v2, 4) if p_face_v2 is not None else "skipped",
@@ -1421,5 +1461,6 @@ class DeepfakeDetector:
             "face_detected": face_detected,
             "face_box_px": face_box_px,
             "primary_model": primary_model_name,
+            "fallback_active": bool(getattr(self, "fallback_active", getattr(self, "smaug_detector", None) is None)),
             "latency_ms": int(round((time.perf_counter() - started) * 1000.0)),
         }

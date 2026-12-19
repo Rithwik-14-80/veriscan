@@ -481,6 +481,7 @@ export default function VerdictCard({
                         <span className="text-[var(--text-secondary)]">Primary Detector</span>
                         <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
                           {signalBreakdown.technical_details.primary_model}
+                          {signalBreakdown.technical_details.fallback_active ? " (Fallback)" : ""}
                         </span>
                       </div>
                     )}

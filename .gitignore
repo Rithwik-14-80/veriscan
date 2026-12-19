@@ -40,6 +40,12 @@ frontend/node_modules/
 dist/
 frontend/dist/
 
+# Desktop Guard build artifacts & standalone binaries (publish via GitHub Releases)
+desktop_guard/build/
+desktop_guard/dist/
+desktop_guard/*.spec
+desktop_guard/.build_venv/
+
 # OS & editor files
 .DS_Store
 Thumbs.db

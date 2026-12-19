@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { FileDown, History, Loader2, LogOut, UserCheck } from "lucide-react";
+import { FileDown, History, Loader2, LogOut, Monitor, UserCheck } from "lucide-react";
 import { useAuth } from "./context/AuthContext.jsx";
 import {
   ApiError,
@@ -20,6 +20,7 @@ import TemporalAnalysisStrip from "./components/TemporalAnalysisStrip.jsx";
 import FrequencyChart from "./components/FrequencyChart.jsx";
 import FileDetailsPanel from "./components/FileDetailsPanel.jsx";
 import ScanHistoryDrawer from "./components/ScanHistoryDrawer.jsx";
+import DesktopGuardCard from "./components/DesktopGuardCard.jsx";
 import { generateForensicPdf } from "./utils/generateForensicPdf.js";
 
 const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
@@ -321,6 +322,21 @@ export default function App() {
           <div className="flex shrink-0 items-center gap-2.5">
             <button
               type="button"
+              onClick={() => {
+                const el = document.getElementById("desktop-guard-companion");
+                if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+              }}
+              className="hidden cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--accent-primary-muted)] px-3 py-2 text-xs font-semibold text-[var(--accent-primary)] shadow-[0_0_16px_rgba(52,211,153,0.16)] transition-all duration-150 hover:border-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20 xl:inline-flex"
+            >
+              <Monitor className="h-3.5 w-3.5 shrink-0" />
+              <span>Desktop Guard (.exe)</span>
+              <span className="rounded border border-[var(--accent-primary)]/40 bg-[var(--bg-base)] px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-[var(--accent-primary)]">
+                Win
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setIsHistoryOpen(true)}
               className="cyber-btn-secondary inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-medium"
             >
@@ -452,6 +468,8 @@ export default function App() {
           <FrequencyChart frequencySpectrum={activeSpectrum} />
           <FileDetailsPanel fileDetails={analysis?.file_details} />
         </div>
+
+        <DesktopGuardCard className="mt-5" />
       </main>
 
       <footer className="cyber-footer py-4 text-xs">

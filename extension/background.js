@@ -1,6 +1,7 @@
 const MENU_ID = "scan-with-veriscan";
 const PRODUCTION_BASE_URL =
   "https://rithwik-14-80--veriscan-backend-fastapi-app.us-east.modal.run";
+const LOCAL_BASE_URL = "http://127.0.0.1:8001";
 const ANALYZE_TIMEOUT_MS = 95000;
 const STREAM_FRAME_TIMEOUT_MS = 10000;
 const HEALTH_TIMEOUT_MS = 12000;
@@ -30,7 +31,11 @@ function registerContextMenu() {
 
 chrome.runtime.onInstalled.addListener(() => {
   registerContextMenu();
-  chrome.storage.local.set({ backendMode: "production" });
+  chrome.storage.local.get(["backendMode"], (stored) => {
+    if (!stored.backendMode) {
+      chrome.storage.local.set({ backendMode: "production" });
+    }
+  });
 });
 
 chrome.runtime.onStartup.addListener(() => {
@@ -38,7 +43,13 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 async function getBackendConfig() {
-  return { mode: "production", baseUrl: PRODUCTION_BASE_URL };
+  return new Promise((resolve) => {
+    chrome.storage.local.get(["backendMode"], (data) => {
+      const mode = data.backendMode === "local" ? "local" : "production";
+      const baseUrl = mode === "local" ? LOCAL_BASE_URL : PRODUCTION_BASE_URL;
+      resolve({ mode, baseUrl });
+    });
+  });
 }
 
 function extractProbability(result) {

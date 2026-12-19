@@ -516,3 +516,84 @@ def test_stream_analyze_frame_endpoint(monkeypatch):
         assert r_limit.status_code == 429
 
     auth_service._stream_ip_timestamps.clear()
+
+
+def test_account_delete_cors_preflight_and_firebase_fallback(monkeypatch):
+    init_db()
+    uid = f"uid-cors-{uuid.uuid4().hex[:8]}"
+
+    monkeypatch.setattr(
+        auth_service.firebase_auth,
+        "verify_id_token",
+        lambda _tok, check_revoked=True: {
+            "uid": uid,
+            "email": f"{uid}@example.com",
+            "name": "CORS User",
+            "email_verified": True,
+        },
+    )
+    monkeypatch.setattr(auth_service, "init_firebase", lambda: None)
+    monkeypatch.setattr(backend_main, "init_firebase", lambda: None)
+    monkeypatch.setattr(user_routes, "init_firebase", lambda: None)
+
+    def broken_delete_user(_uid):
+        raise RuntimeError("Simulated Admin failure")
+
+    monkeypatch.setattr(user_routes.firebase_auth, "delete_user", broken_delete_user)
+
+    class StubDetector:
+        is_ready = True
+
+    with TestClient(backend_main.app) as client:
+        monkeypatch.setattr(backend_main.app.state, "detector", StubDetector(), raising=False)
+
+        # 1. CORS preflight for DELETE /api/v1/user/account from production Vercel URL
+        r_opt = client.options(
+            "/api/v1/user/account",
+            headers={
+                "Origin": "https://veriscan-omega.vercel.app",
+                "Access-Control-Request-Method": "DELETE",
+                "Access-Control-Request-Headers": "authorization,x-confirm-delete,content-type",
+            },
+        )
+        assert r_opt.status_code == 200
+        assert r_opt.headers.get("access-control-allow-origin") == "https://veriscan-omega.vercel.app"
+        assert r_opt.headers.get("access-control-allow-credentials") == "true"
+        allowed_hdrs = (r_opt.headers.get("access-control-allow-headers") or "").lower()
+        assert "x-confirm-delete" in allowed_hdrs
+        assert "authorization" in allowed_hdrs
+
+        # Seed user + scan
+        assert client.get("/api/v1/user/profile", headers={"Authorization": "Bearer ok"}).status_code == 200
+
+        # 2. Firebase failure still returns 200 deleted_db=True, deleted_firebase=False + CORS header
+        r_del = client.delete(
+            "/api/v1/user/account",
+            headers={
+                "Origin": "https://veriscan-omega.vercel.app",
+                "Authorization": "Bearer ok",
+                "X-Confirm-Delete": "DELETE",
+            },
+        )
+        assert r_del.status_code == 200
+        assert r_del.headers.get("access-control-allow-origin") == "https://veriscan-omega.vercel.app"
+        body = r_del.json()
+        assert body["deleted_db"] is True
+        assert body["deleted_firebase"] is False
+
+        db = SessionLocal()
+        try:
+            assert db.query(User).filter(User.id == uid).count() == 0
+        finally:
+            db.close()
+
+        # 3. Verify GET /health reports logic_version, primary_model, fallback_active, and face_detector_active
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        h = r_health.json()
+        assert h["status"] == "ok"
+        assert h["model_ready"] is True
+        assert h["logic_version"] == "3.3.0"
+        assert "primary_model" in h
+        assert "fallback_active" in h
+        assert "face_detector_active" in h
